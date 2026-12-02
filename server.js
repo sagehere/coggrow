@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
-import { createHash, randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modules, makeQuestions, score } from './content.js';
 import { AiGenerationError, aiConfigured, generateReading } from './ai.js';
-import { adaptation, ageInMonths, cycleDay, cycleDefault, dayKey, dayOffset, daysBetween, focusLabels, ruleVersion, tasksFor, validDate } from './rules.js';
+import { readingBank, readingCount, readingModules } from './reading.js';
+import { adaptation, ageBand, ageInMonths, initialLevel, maxTrainingAge, cycleDay, cycleDefault, dayKey, dayOffset, daysBetween, focusLabels, ruleVersion, tasksFor, validDate } from './rules.js';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dataPath = process.env.DATA_DIR || join(root,'data');
@@ -32,7 +33,22 @@ CREATE TABLE IF NOT EXISTS states (child TEXT REFERENCES children(id) ON DELETE 
 CREATE TABLE IF NOT EXISTS events (child TEXT REFERENCES children(id) ON DELETE CASCADE, time INTEGER, module TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, child TEXT REFERENCES children(id) ON DELETE CASCADE, date TEXT, focus TEXT, value TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, child TEXT NOT NULL REFERENCES children(id) ON DELETE CASCADE, module TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL);
-PRAGMA user_version = 2;
+CREATE TABLE IF NOT EXISTS reading_items (
+  id TEXT PRIMARY KEY, child TEXT NOT NULL REFERENCES children(id) ON DELETE CASCADE,
+  module TEXT NOT NULL, mode TEXT NOT NULL, band TEXT NOT NULL, grade INTEGER NOT NULL, tier INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
+  session TEXT REFERENCES sessions(id) ON DELETE CASCADE, slot INTEGER, withdrawn INTEGER,
+  UNIQUE(child,fingerprint), UNIQUE(session,slot)
+);
+CREATE INDEX IF NOT EXISTS reading_reserve ON reading_items(child,module,mode,band,grade,tier,created);
+CREATE TABLE IF NOT EXISTS trial_retries (
+  session TEXT REFERENCES sessions(id) ON DELETE CASCADE, idx INTEGER, nonce TEXT, info TEXT,
+  PRIMARY KEY(session,idx), UNIQUE(session,nonce),
+  FOREIGN KEY(session,idx) REFERENCES trials(session,idx) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS reading_budget (
+  child TEXT REFERENCES children(id) ON DELETE CASCADE, date TEXT, used INTEGER, PRIMARY KEY(child,date)
+);
 COMMIT;`);
 const q = sql => db.prepare(sql);
 const all = (sql,...args) => q(sql).all(...args);
@@ -98,16 +114,25 @@ async function body(req){
   return value;
 }
 const today = () => dayKey(timezone);
+tx(()=>{
+  if(!all("PRAGMA table_info(sessions)").some(col=>col.name==='rules_version')){
+    db.exec("ALTER TABLE sessions ADD COLUMN rules_version TEXT NOT NULL DEFAULT '1'");
+  }
+  db.exec('PRAGMA user_version = 3');
+});
+const bank=readingBank({all,get,run,tx,today});
+const preparations=new Map();
+const probeModules=new Set(['flanker','stroop','memory','search','tracks','matrix','switch']);
 const configOf = plan => parse(plan.config);
 const formatProfile = row => {
   const profile=parse(row.profile);
   const ageMonths=ageInMonths(profile.birth,today());
-  return {id:row.id,...profile,ageMonths,ageBand:ageMonths<96||ageMonths>=156?'试用年龄范围外':ageMonths<120?'8～9 岁':ageMonths<144?'10～11 岁':'12 岁'};
+  return {id:row.id,...profile,ageMonths,ageBand:ageBand(ageMonths).label};
 };
 function validateProfile(data){
   const name=typeof data.name==='string'?data.name.trim():'';
   const birth=data.birth;
-  if(!name||name.length>24||!validDate(birth)||birth>today()||ageInMonths(birth,today())>215) fail(400,'请填写昵称和有效生日。');
+  if(!name||name.length>24||!validDate(birth)||birth>today()||ageInMonths(birth,today())>maxTrainingAge) fail(400,'请填写昵称和有效生日。');
   if(!Number.isInteger(data.grade)||data.grade<1||data.grade>12) fail(400,'请选择当前年级。');
   return {name,birth,grade:data.grade,theme:data.theme==='rail'?'rail':'general',scope:typeof data.scope==='string'?data.scope.trim().slice(0,200):''};
 }
@@ -140,8 +165,11 @@ function dayView(child,date,save=false,states=statesOf(child)){
   const config=configOf(plan);
   const row=get('SELECT * FROM days WHERE child=? AND date=?',child,date);
   const sessions=all('SELECT id,module,status FROM sessions WHERE child=? AND date=? AND scheduled=1',child,date);
-  const persisted=row?parse(row.tasks):tasksFor(config,date,modules,states);
-  const tasks=(row?.rest||config.paused)?persisted.filter(task=>sessions.some(s=>s.module===task.id)):persisted;
+  const profile=parse(get('SELECT profile FROM children WHERE id=?',child).profile);
+  const dated={...profile,ageMonths:ageInMonths(profile.birth,date)};
+  const persisted=row?parse(row.tasks):tasksFor(config,date,modules,states,dated);
+  const tasks=(row?.rest||config.paused||dated.ageMonths>maxTrainingAge)
+    ?persisted.filter(task=>sessions.some(s=>s.module===task.id)):persisted;
   if(save&&!row) run('INSERT INTO days VALUES(?,?,?,?,0)',child,date,plan.version,json(tasks));
   return {date,tasks:tasks.map(task=>({...task,session:sessions.find(s=>s.module===task.id)})),
     rest:!!row?.rest||config.paused||!tasks.length, override:row?.rest||0,cycle:cycleDay(config,date),version:row?.version||plan.version,reason:plan.reason};
@@ -165,23 +193,28 @@ function viewSession(s,results){
   const question=questions[rows.length];
   let next;
   if(question && s.status==='active'){
-    const {correct,evidence,error,comparison,target,...publicQuestion}=question;
-    if(!publicQuestion.hint&&s.support&&mod.kind==='choice') publicQuestion.hint=mod.desc+'。';
+    const {correct,evidence,error,comparison,target,scenario,model,...publicQuestion}=question;
+    if(s.mode!=='train') delete publicQuestion.hint;
+    else if(!publicQuestion.hint&&s.support&&mod.kind==='choice') publicQuestion.hint=mod.desc+'。';
     next={...publicQuestion};
   }
   const result=last?parse(last.info):null;
   const valid=rows.map(row=>parse(row.info)).filter(r=>r.valid);
   return {id:s.id,module:s.module,mode:s.mode,level:s.level,support:!!s.support,device:s.device,total:questions.length,
-    index:rows.length,status:s.status,question:next,
+    index:rows.length,status:s.status,question:next,rulesVersion:s.rules_version,preparing:s.status==='active'&&!question,
     last:s.mode==='check'?null:result&&{correct:result.correct,valid:result.valid,evidence:result.evidence,error:result.error},
     summary:s.status==='active'?undefined:{valid:valid.length,correct:valid.filter(r=>r.correct).length,independent:valid.filter(r=>r.correct&&!r.hint).length},
     title:mod.name};
 }
 function metrics(row){
-  const data=all('SELECT info FROM trials WHERE session=? ORDER BY idx',row.id).map(x=>parse(x.info)).filter(x=>x.valid);
+  const data=all(`SELECT t.info FROM trials t WHERE t.session=? AND NOT EXISTS
+    (SELECT 1 FROM reading_items r WHERE r.session=t.session AND r.slot=t.idx AND r.withdrawn IS NOT NULL)
+    ORDER BY t.idx`,row.id).map(x=>parse(x.info)).filter(x=>x.valid&&!x.probe);
+  const corrected=all('SELECT info FROM trial_retries WHERE session=?',row.id).map(item=>parse(item.info));
   const rt=data.filter(x=>x.correct&&x.rt!==null&&x.answer!=='wait').map(x=>x.rt).sort((a,b)=>a-b);
-  return {startedAt:row.started,n:data.length,independent:data.filter(x=>x.correct&&!x.hint).length,
+  return {startedAt:row.started,rulesVersion:row.rules_version,n:data.length,independent:data.filter(x=>x.correct&&!x.hint).length,
     correct:data.filter(x=>x.correct).length,hints:data.filter(x=>x.hint).length,
+    retries:corrected.length,corrected:corrected.filter(x=>x.correct).length,
     targets:data.filter(x=>x.target===true).length,distractors:data.filter(x=>x.target===false).length,
     misses:data.filter(x=>x.target===true&&!x.correct).length,falseAlarms:data.filter(x=>x.target===false&&!x.correct).length,
     comparison:data.filter(x=>x.error==='比较对象读反').length,
@@ -199,14 +232,19 @@ function finish(s){
     return;
   }
   if(s.mode!=='train'||mod.max===1) return;
-  const state=statesOf(s.child)[s.module]||{level:1,support:0,changedAt:0};
+  if(s.rules_version!==ruleVersion) return;
+  const saved=statesOf(s.child)[s.module];
+  const state=saved||{level:s.level,support:s.support,changedAt:0,provisional:!parse(s.questions)[0]?.probe};
   if(state.level!==s.level||!!state.support!==!!s.support) return;
   const groups=all(`SELECT * FROM sessions WHERE child=? AND module=? AND mode='train' AND status='complete'
-    AND level=? AND support=? AND device=? ORDER BY started DESC LIMIT 3`,s.child,s.module,s.level,s.support,s.device).map(metrics);
+    AND level=? AND support=? AND device=? AND rules_version=? ORDER BY started DESC LIMIT 3`,s.child,s.module,s.level,s.support,s.device,ruleVersion).map(metrics);
   const change=adaptation(state,groups,mod);
-  if(!change) return;
+  if(!change&&saved) return;
+  if(!change&&(groups[0]?.n||0)<mod.minimum) return;
+  const next=change||{level:state.level,support:!!state.support};
   run(`INSERT INTO states VALUES(?,?,?,?,?) ON CONFLICT(child,module) DO UPDATE SET
-    level=excluded.level,support=excluded.support,changedAt=excluded.changedAt`,s.child,s.module,change.level,+change.support,now());
+    level=excluded.level,support=excluded.support,changedAt=excluded.changedAt`,s.child,s.module,next.level,+next.support,change?now():0);
+  if(!change) return;
   run('INSERT INTO events VALUES(?,?,?,?)',s.child,now(),s.module,json({...change,from:state.level,ruleVersion,evidence:groups.map(({n,independent})=>({n,independent}))}));
   const effective=dayOffset(today(),1);
   const base=currentPlan(s.child,effective);
@@ -334,28 +372,24 @@ async function api(req,res,url){
         const existing=get("SELECT * FROM sessions WHERE child=? AND module=? AND mode=? AND scheduled=0 AND status='active' ORDER BY started DESC LIMIT 1",child,mod.id,mode);
         if(existing) return viewSession(existing);
       }
+      if(profile.ageMonths>maxTrainingAge) fail(409,'训练支持至 18 岁，可继续查看历史。');
       const state=statesOf(child)[mod.id];
-      const level=mode==='train'?((scheduled?task?.level:null)??state?.level??1):1;
-      const support=mode==='train'&&!!((scheduled?task?.support:null)??state?.support);
+      const level=mode==='train'?(state?.level??initialLevel(mod,profile)):Math.min(ageBand(profile.ageMonths).level,mod.max);
+      const support=mode==='train'&&!!state?.support;
       const id=randomUUID();
-      const exposure=mode==='train'?0:get(
-        "SELECT count(*) n FROM sessions WHERE child=? AND module=? AND mode IN ('baseline','check')",child,mod.id
-      ).n;
-      const questions=makeQuestions(mod.id,level,profile,mode,support,exposure);
-      if(mode==='train'&&['reading','cause','sentence'].includes(mod.id)){
-        const reviewed=get("SELECT body FROM drafts WHERE child=? AND module=? AND status='approved' ORDER BY created DESC LIMIT 1",child,mod.id);
-        if(reviewed){
-          const question=parse(reviewed.body);
-          const options=question.options.map(option=>({option,order:randomInt(1_000_000)})).sort((a,b)=>a.order-b.order).map(v=>v.option);
-          questions[questions.length-1]={...question,options};
-        }
+      let questions=readingModules.has(mod.id)?Array(readingCount).fill(null):makeQuestions(mod.id,level,profile,mode,support);
+      if(mode==='train'&&!state&&probeModules.has(mod.id)){
+        const count=['memory','tracks'].includes(mod.id)?2:3;
+        questions=questions.slice(0,count).map(item=>({...item,probe:true}));
       }
-      run('INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',id,child,current,mod.id,mode,level,+support,
-        input.device==='touch'?'touch':input.device==='keyboard'?'keyboard':'pointer',json(questions),now(),null,'active',+scheduled);
+      run(`INSERT INTO sessions
+        (id,child,date,module,mode,level,support,device,questions,started,finished,status,scheduled,rules_version)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,child,current,mod.id,mode,level,+support,
+        input.device==='touch'?'touch':input.device==='keyboard'?'keyboard':'pointer',json(questions),now(),null,'active',+scheduled,ruleVersion);
       return viewSession(getSession(id,child));
     }));
   }
-  const sessionRoute=sub.match(/^\/sessions\/([a-f0-9-]+)(\/(answer|stop))?$/);
+  const sessionRoute=sub.match(/^\/sessions\/([a-f0-9-]+)(\/(answer|stop|prepare|retry-answer))?$/);
   if(sessionRoute){
     const [,id,,action]=sessionRoute;
     const initial=getSession(id,child);
@@ -363,8 +397,58 @@ async function api(req,res,url){
     if(method==='GET'&&!action) return respond(res,viewSession(initial));
     if(method!=='POST'||!action) fail(405,'请求方式有误。');
     const input=await body(req);
+    if(action==='prepare'){
+      const current=viewSession(initial);
+      if(!current.preparing||!readingModules.has(initial.module)) return respond(res,current);
+      if(input.background===true){
+        const key=id+':'+current.index;
+        let state=preparations.get(key);
+        if(!state||input.retry===true&&state.issue){
+          state={running:true};
+          if(preparations.size>=128){
+            for(const [oldKey,old] of preparations){
+              if(!old.running) preparations.delete(oldKey);
+              if(preparations.size<96) break;
+            }
+          }
+          preparations.set(key,state);
+          void bank.prepare(profile,initial,current.index).then(()=>{
+            const updated=getSession(id,child);
+            if(!updated||!viewSession(updated).preparing) preparations.delete(key);
+            else state.issue='新题暂时没准备好，请重试。';
+          }).catch(error=>{
+            state.issue=error instanceof AiGenerationError?error.message:'新题暂时没准备好，请重试。';
+            if(!(error instanceof AiGenerationError)) console.error(error);
+          }).finally(()=>{state.running=false;});
+        }
+        const issue=state.issue&&(parent?state.issue:'新题暂时没准备好，请重试或先练别项。');
+        return respond(res,{...current,readingIssue:issue});
+      }
+      try{
+        await bank.prepare(profile,initial,current.index);
+        const updated=getSession(id,child);
+        if(!updated) fail(404,'找不到这次训练。');
+        return respond(res,viewSession(updated));
+      }catch(error){
+        if(error instanceof AiGenerationError) fail(503,parent?error.message:'新题暂时没准备好，请重试或先练别项。');
+        throw error;
+      }
+    }
     return respond(res,tx(()=>{
       const session=getSession(id,child);
+      if(action==='retry-answer'){
+        if(session.mode!=='train'||session.module!=='math'||!Number.isInteger(input.index)||
+          typeof input.nonce!=='string'||!(/^[\w-]{12,80}$/.test(input.nonce))) fail(400,'这题无法重试。');
+        const prior=get('SELECT info FROM trials WHERE session=? AND idx=?',id,input.index);
+        const question=parse(session.questions)[input.index];
+        if(!prior||parse(prior.info).error!=='比较对象读反'||!question?.retryPrompt||
+          !question.options.includes(input.answer)) fail(400,'这题无法重试。');
+        const retry=get('SELECT info FROM trial_retries WHERE session=? AND idx=?',id,input.index);
+        if(retry) return parse(retry.info);
+        const result={answer:input.answer,correct:score(question,'choice',input.answer),assisted:true,ruleVersion:session.rules_version};
+        run('INSERT INTO trial_retries VALUES(?,?,?,?)',id,input.index,input.nonce,json(result));
+        return result;
+      }
       if(action==='stop'){
         if(session.status==='active') run('UPDATE sessions SET status=?,finished=? WHERE id=?',input.fatigue?'fatigue':'skipped',now(),id);
         if(input.fatigue&&session.status==='active'&&session.scheduled){
@@ -379,13 +463,14 @@ async function api(req,res,url){
       const idx=get('SELECT count(*) n FROM trials WHERE session=?',id).n;
       if(input.index!==idx) return viewSession(session);
       const question=parse(session.questions)[idx];
+      if(!question) fail(409,'新题还在准备。');
       const kind=modules[session.module].kind;
       const invalid=['hidden','blur','paused','input-change'].includes(input.invalid)?input.invalid:null;
       const correct=score(question,kind,input.answer);
       const info={answer:input.answer??null,correct,valid:!invalid,invalid,hint:session.mode==='train'&&input.hint===true,
-        rt:['signal','grid'].includes(kind)&&Number.isFinite(input.rt)?Math.max(0,Math.min(3600000,Math.round(input.rt))):null,target:question.target,
+        rt:(['signal','grid'].includes(kind)||question.exposure>0)&&Number.isFinite(input.rt)?Math.max(0,Math.min(3600000,Math.round(input.rt))):null,target:question.target,
         error:correct||invalid?null:question.comparison===input.answer&&question.comparison?'比较对象读反':question.error||((kind==='signal')?(question.target?'漏答':'误触'):'作答有误'),
-        evidence:question.evidence||null,ruleVersion};
+        evidence:question.evidence||null,probe:question.probe===true,ruleVersion:session.rules_version};
       run('INSERT INTO trials VALUES(?,?,?,?)',id,idx,input.nonce,json(info));
       if(kind==='grid'&&(!correct||invalid)){
         // Unsuccessful clicks are stored alongside the target step, while the next index is still the same target.
@@ -394,13 +479,28 @@ async function api(req,res,url){
         if(questions.length<=questions[0].grid.length+45) run('UPDATE sessions SET questions=? WHERE id=?',json(questions),id);
       }
       const fresh=getSession(id,child);
-      if(idx+1===parse(fresh.questions).length) finish(fresh);
+      const presented=parse(fresh.questions);
+      if(idx+1===presented.length&&question.probe){
+        const trials=all('SELECT info FROM trials WHERE session=? ORDER BY idx',id).map(row=>parse(row.info));
+        const reliable=trials.every(trial=>trial.valid&&!trial.hint);
+        const right=trials.filter(trial=>trial.correct).length;
+        const level=reliable&&right===trials.length?Math.min(session.level+2,modules[session.module].max):
+          reliable&&right<=1?Math.max(1,session.level-1):session.level;
+        const support=reliable&&right===0;
+        const challenge=makeQuestions(session.module,level,profile,'train',support);
+        run('UPDATE sessions SET questions=?,level=?,support=? WHERE id=?',json([...presented,...challenge]),level,+support,id);
+        if(level!==session.level||support) run('INSERT INTO events VALUES(?,?,?,?)',child,now(),session.module,
+          json({from:session.level,level,support,ruleVersion,reason:level>session.level?'定级题全部答对，进入更高挑战':'定级题显示需要更轻的挑战',
+            evidence:[{n:trials.length,independent:right}]}));
+      }else if(idx+1===presented.length) finish(fresh);
       return viewSession(getSession(id,child));
     }));
   }
   if(!parent) fail(403,'这一项需要家长账号。');
   if(sub==='/drafts'&&method==='GET'){
-    return respond(res,{drafts:all('SELECT * FROM drafts WHERE child=? ORDER BY created DESC LIMIT 10',child).map(row=>({...row,body:parse(row.body)}))});
+    return respond(res,{drafts:all('SELECT * FROM drafts WHERE child=? ORDER BY created DESC LIMIT 10',child).map(row=>({...row,body:parse(row.body)})),
+      generated:all('SELECT id,module,body,withdrawn FROM reading_items WHERE child=? AND session IS NOT NULL ORDER BY created DESC LIMIT 20',child)
+        .map(item=>({...item,body:parse(item.body)}))});
   }
   if(sub==='/drafts'&&method==='POST'){
     const input=await body(req);
@@ -418,6 +518,11 @@ async function api(req,res,url){
   }
   if(sub==='/review'&&method==='POST'){
     const input=await body(req);
+    if(input.withdraw===true){
+      const changed=run('UPDATE reading_items SET withdrawn=? WHERE id=? AND child=? AND withdrawn IS NULL',now(),String(input.id||''),child);
+      if(!changed.changes) fail(404,'没有找到这道阅读题。');
+      return respond(res,{ok:true});
+    }
     const action=input.approve===true?'approved':'rejected';
     const change=run("UPDATE drafts SET status=? WHERE child=? AND id=? AND status='pending'",action,child,String(input.id||''));
     if(!change.changes) fail(404,'没有找到待审核的材料。');
@@ -475,7 +580,10 @@ async function api(req,res,url){
       .map(x=>({...x,info:parse(x.info)}));
     if(sub==='/export.json') return download(res,json({schema:1,ruleVersion,profile,sessions:sessions.map(s=>({...s,questions:parse(s.questions)})),trials,
       plans:all('SELECT * FROM plans WHERE child=?',child),days:all('SELECT * FROM days WHERE child=?',child),
-      observations:all('SELECT * FROM observations WHERE child=?',child),events:all('SELECT * FROM events WHERE child=?',child)}),'application/json','coggrow.json');
+      observations:all('SELECT * FROM observations WHERE child=?',child),events:all('SELECT * FROM events WHERE child=?',child),
+      reading:all('SELECT id,module,mode,band,tier,session,slot,withdrawn FROM reading_items WHERE child=? AND session IS NOT NULL',child),
+      retries:all('SELECT r.* FROM trial_retries r JOIN sessions s ON s.id=r.session WHERE s.child=?',child)
+        .map(row=>({...row,info:parse(row.info)}))}),'application/json','coggrow.json');
     const sessionMap=new Map(sessions.map(s=>[s.id,s]));
     const lines=[['会话','日期','模块','模式','序号','作答','正确','有效','无效原因','提示','毫秒','错误','规则版本']];
     for(const t of trials) {

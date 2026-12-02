@@ -1,5 +1,6 @@
 export const cycleDefault = '11011010';
-export const ruleVersion = '1';
+export const ruleVersion = '2';
+export const maxTrainingAge = 227;
 export const focusLabels = { reading:'阅读理解', math:'数学读题', attention:'注意力', logic:'逻辑推理' };
 export function dayKey(timezone, now = new Date()) {
   const fields = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
@@ -23,13 +24,25 @@ export function ageInMonths(birth, date) {
   const lastDay = new Date(Date.UTC(year,month,0)).getUTCDate();
   return Math.max(0,(year-y)*12 + month-m - Number(day < Math.min(d,lastDay)));
 }
+export function ageBand(months) {
+  if(months<96) return {id:'early',label:'8 岁以下',level:1};
+  if(months<120) return {id:'8-9',label:'8～9 岁',level:1};
+  if(months<156) return {id:'10-12',label:'10～12 岁',level:2};
+  if(months<192) return {id:'13-15',label:'13～15 岁',level:3};
+  if(months<=maxTrainingAge) return {id:'16-18',label:'16～18 岁',level:4};
+  return {id:'adult',label:'19 岁及以上',level:4};
+}
+export function initialLevel(mod,profile) {
+  if(!profile||mod.id==='math'||mod.id==='model'||['reading','cause','sentence'].includes(mod.id)) return 1;
+  return Math.min(ageBand(profile.ageMonths).level,mod.max);
+}
 export function cycleDay(config, date) {
   const offset = daysBetween(config.anchor,date);
   return offset < 0 ? -1 : offset % config.cycle.length;
 }
-export function tasksFor(config, date, modules, states) {
+export function tasksFor(config, date, modules, states, profile) {
   const index = cycleDay(config,date);
-  if (index < 0 || config.paused || config.cycle[index] !== '1') return [];
+  if (profile?.ageMonths > maxTrainingAge || index < 0 || config.paused || config.cycle[index] !== '1') return [];
   const turn = daysBetween(config.anchor,date);
   const attention = ['schulte','go','memory','cpt','flanker','stroop','search'];
   const logic = ['tracks','matrix','switch','tower','cause'];
@@ -52,15 +65,22 @@ export function tasksFor(config, date, modules, states) {
     const minutes = modules[id].minutes;
     if (minutes > remaining) return [];
     remaining -= minutes;
-    return [{id, minutes, level: states[id]?.level || 1, support: !!states[id]?.support}];
+    return [{id, minutes, level: states[id]?.level || initialLevel(modules[id],profile), support: !!states[id]?.support}];
   });
 }
 export function adaptation(state, groups, mod) {
   const [a,b,c] = groups;
   if (!a || a.n < mod.minimum) return null;
   const good = g => g && g.n >= mod.minimum && g.independent/g.n >= mod.up
-    && (mod.kind !== 'signal' || (g.targets >= 8 && g.distractors >= 5 && g.misses/g.targets <= .2 && g.falseAlarms/g.distractors <= .2));
+    && (mod.kind !== 'signal' || (g.targets >= 6 && g.distractors >= 5 && g.misses/g.targets <= .2 && g.falseAlarms/g.distractors <= .2));
   const weak = g => g && g.n >= mod.minimum && g.independent/g.n < mod.down;
+  if(state.provisional&&mod.minimum>=3&&good(a)&&a.independent/a.n>=.9&&state.level<mod.max) {
+    const step=mod.kind==='signal'?1:2;
+    return {level:Math.min(state.level+step,mod.max),support:false,reason:'首组独立表现稳定，提高挑战'};
+  }
+  if(state.provisional&&weak(a)) {
+    return {level:Math.max(1,state.level-1),support:true,reason:a.comparison?'首组出现比较对象读反，下组加入提示':'首组难度偏高，下组从带提示的任务开始'};
+  }
   const lastChange = state.changedAt || 0;
   if (good(a) && good(b) && good(c) && c.startedAt > lastChange) {
     if (state.support) return {level:state.level,support:false,reason:'连续三组独立完成达标，减少提示'};

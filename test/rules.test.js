@@ -49,18 +49,22 @@ test('all modules generate well-formed items and support scoring',()=>{
 });
 
 test('every generated route is solvable within its budget',()=>{
-  for(let level=1;level<=3;level++) for(let run=0;run<12;run++){
+  for(let level=1;level<=6;level++) for(let run=0;run<12;run++){
     for(const q of makeQuestions('tracks',level,{ageMonths:120})){
       const distance=cell=>[Math.floor(cell/q.size),cell%q.size];
       const neighbors=cell=>Array.from({length:q.end+1},(_,i)=>i).filter(next=>{
         const [a,b]=distance(cell),[c,d]=distance(next);
         return Math.abs(a-c)+Math.abs(b-d)===1&&!q.walls.includes(next);
       });
-      const seen=new Set([0]), queue=[[0]];
-      for(const route of queue) for(const cell of neighbors(route.at(-1))){
-        if(!seen.has(cell)){seen.add(cell);queue.push([...route,cell]);}
+      const route=[0];
+      for(const stop of [...q.checkpoints,q.end]){
+        const start=route.at(-1);
+        const seen=new Set([start]), queue=[[start]];
+        for(const partial of queue) for(const cell of neighbors(partial.at(-1))){
+          if(!seen.has(cell)){seen.add(cell);queue.push([...partial,cell]);}
+        }
+        route.push(...queue.find(partial=>partial.at(-1)===stop).slice(1));
       }
-      const route=queue.find(r=>r.at(-1)===q.end);
       assert.equal(score(q,'path',route),true);
       assert.equal(score(q,'path',[0,q.end]),false);
     }

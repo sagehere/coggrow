@@ -54,7 +54,7 @@ test('page script paints today, calendar, report and parent settings with API re
   assert.equal(submit.disabled,false);
   await click('[data-nav]',{nav:'today'});
   await click('[data-action]',{action:'start',id:'math',scheduled:'true'});
-  assert.match(el.innerHTML,/先看规则/);
-  await click('[data-action]',{action:'begin'});
+  assert.match(el.innerHTML,/看规则/);
+  assert.doesNotMatch(el.innerHTML,/我准备好了/);
   assert.match(el.innerHTML,/题目要你求什么/);
 });

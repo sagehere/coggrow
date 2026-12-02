@@ -4,10 +4,10 @@ const labels={reading:'阅读理解',math:'数学读题',attention:'注意力',l
 const colors={attention:'mint',reading:'lavender',math:'peach',logic:'blue',calm:'sand'};
 const glyph={attention:'◎',reading:'≡',math:'∑',logic:'◇',calm:'≈'};
 const observationLabels={improved:'有改善',same:'差不多',harder:'更困难',unseen:'未观察'};
-const stageLabels={train:'练习',check:'独立复测',baseline:'起点任务'};
-let bootstrap, detail, selected, section='today', month, report, calendar, session, drafts=[];
+let bootstrap, detail, selected, section='today', month, report, calendar, session, drafts=[], generated=[];
 let epoch=0, timer, toastTimer, startTime=0, busy=false, resetActivity, hinted=false, cut=false;
 let panel='', authMode='', invalid=null, awaitingInput=false, calmRemaining=120;
+let feedback=null, readingFailure='', preparingKey='';
 const $=selector=>document.querySelector(selector);
 const esc=value=>String(value??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const nonce=()=>crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
@@ -58,7 +58,7 @@ function authScreen(){
   const child=authMode==='child'&&!setup;
   app.innerHTML='<div class="sign-in"><section class="auth-story"><div class="brand">'+logo()+'</div>'+
     '<div class="story-title"><h1>今天，<br>想明白一点。</h1><p>注意力、阅读理解和数学读题，每天一点。</p></div>'+heroArt()+
-    '<p class="story-foot">适合 8～12 岁儿童的家庭练习</p></section>'+
+    '<p class="story-foot">面向 8～18 岁的家庭练习</p></section>'+
     '<section class="auth-side"><div class="auth-card"><span class="badge mint">'+(setup?'首次设置':child?'儿童入口':'家长入口')+'</span>'+
     '<h2>'+(setup?'创建家长账号':child?'开始我的练习':'登录家长账号')+'</h2><form id="auth" data-kind="'+(setup?'setup':child?'child-login':'login')+'">'+
     (child?'<label>识别码<input name="code" required autocomplete="username" spellcheck="false"></label><label>儿童口令<input name="pin" required type="password" inputmode="numeric" autocomplete="current-password"></label>':
@@ -149,7 +149,7 @@ function reportScreen(){
   const trains=report.sessions.filter(s=>s.mode==='train'&&moduleFor(s.module).focus!=='calm');
   const checks=report.sessions.filter(s=>s.mode!=='train');
   const sessions=(items)=>items.length?'<div class="record-list">'+items.map(s=>'<details><summary><strong>'+moduleFor(s.module).name+'</strong><span>'+dateText(s.date)+' · '+s.independent+'/'+s.n+' 独立完成</span></summary><div>第 '+s.level+' 级 · '+(s.status==='complete'?'完成':'提前结束')+' · '+s.hints+' 次提示'+
-    (s.medianMs?' · 正确反应中位数 '+s.medianMs+' 毫秒':'')+(s.errors.length?'<br>常见记录：'+esc([...new Set(s.errors)].join('、')):'')+'</div></details>').join('')+'</div>':'<p>目前没有记录。</p>';
+    (s.retries?' · 重试 '+s.retries+' 次，答对 '+s.corrected+' 次':'')+(s.medianMs?' · 正确反应中位数 '+s.medianMs+' 毫秒':'')+(s.errors.length?'<br>常见记录：'+esc([...new Set(s.errors)].join('、')):'')+'</div></details>').join('')+'</div>':'<p>目前没有记录。</p>';
   return '<div class="section-head"><h1>成长记录</h1><p>查看逐组表现、独立任务和作业观察。</p></div>'+
     '<div class="report-grid"><section class="card"><h2>训练表现</h2>'+sessions(trains)+'</section>'+
     '<section class="card"><h2>起点与独立复测</h2>'+sessions(checks)+button('open-modules','选择独立检查 →','','plain')+
@@ -172,7 +172,7 @@ function settingsScreen(){
     '<label>每轮安排<input name="cycle" id="cycle" value="'+config.cycle+'" maxlength="31" pattern="[01]{1,31}" required inputmode="numeric"><small>1 是练习，0 是休息。点击下方日期可切换。</small></label>'+
     '<div id="cycle-chips" class="cycle-chips">'+cycleChips(config.cycle)+'</div><label class="check-label"><input type="checkbox" name="paused"'+(config.paused?' checked':'')+'>暂停后续训练</label>'+
     saveButton('保存计划')+'</form><p class="subtle">阶段开始于 '+dateText(config.stageStart||config.anchor)+'，每四周可安排一次复测。</p></section>'+
-    '<section class="card"><h2>成长档案</h2><p>'+Math.floor(profile.ageMonths/12)+' 岁 '+profile.ageMonths%12+' 个月 · 年级由家长确认</p><form id="profile">'+inputsProfile(profile)+
+    '<section class="card"><h2>成长档案</h2><p>'+Math.floor(profile.ageMonths/12)+' 岁 '+profile.ageMonths%12+' 个月'+(profile.ageBand?' · '+esc(profile.ageBand):'')+' · 年级由家长确认</p><form id="profile">'+inputsProfile(profile)+
     saveButton('更新档案')+'</form>'+button('new-profile','添加另一位儿童','','plain')+'</section>'+
     '<section class="card"><h2>儿童口令</h2><p>设置口令后，孩子可用识别码和口令登录。</p><form id="access"><label>设置 6～10 位数字<input name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,10}" required autocomplete="new-password"></label>'+saveButton('生成儿童入口')+'</form>'+
     (panel.startsWith('code:')?'<div class="code">儿童识别码 <strong>'+esc(panel.slice(5))+'</strong></div>':'')+'</section>'+
@@ -181,8 +181,11 @@ function settingsScreen(){
 }
 function aiScreen(){
   const pending=drafts.filter(d=>d.status==='pending');
-  return '<section class="card"><h2>阅读材料</h2><p>'+(bootstrap.ai?'生成后先核对答案和原文依据，通过后可加入练习。':'内置材料可直接使用。接入模型后可以生成新素材。')+'</p>'+
+  return '<section class="card"><h2>阅读材料</h2><p>'+(bootstrap.ai?'做题时自动生成。发现错题可在这里撤回。':'请配置 AI 服务以自动准备新题。')+'</p>'+
     (bootstrap.ai?'<form id="draft"><label>训练类型<select name="module"><option value="reading">段落理解</option><option value="sentence">句子理解</option><option value="cause">因果推理</option></select></label>'+saveButton('生成待审材料')+'<p id="draft-status" role="status" hidden></p></form>':'')+
+    generated.map(item=>'<details><summary>'+moduleFor(item.module).name+(item.withdrawn?' · 已撤回':'')+'</summary><p>'+esc(item.body.passage)+'</p><p><strong>'+esc(item.body.prompt)+'</strong></p><p>'+
+      esc(item.body.options.join(' / '))+'</p><p>答案 '+esc(item.body.correct)+'</p><p>'+esc(item.body.evidence)+'</p>'+
+      (item.withdrawn?'':button('withdraw-reading','撤回题目','data-id="'+item.id+'"','plain'))+'</details>').join('')+
     pending.map(d=>'<details><summary>'+moduleFor(d.module).name+' · 待审核</summary><p>'+esc(d.body.passage)+'</p><p><strong>'+esc(d.body.prompt)+'</strong></p>'+
       '<p>选项：'+esc(d.body.options.join(' / '))+'</p><p>答案：'+esc(d.body.correct)+'</p><p>'+esc(d.body.evidence)+'</p><p>提示：'+esc(d.body.hint)+'</p>'+
       '<div class="module-actions">'+button('review','审核通过','data-id="'+d.id+'" data-approve="true"','primary')+
@@ -211,43 +214,61 @@ async function load(target=section){
     calendar=(await api(childPath('/calendar?month='+month))).days;
   }
   if(section==='report'&&isParent()) report=await api(childPath('/report'));
-  if(section==='settings'&&isParent()) drafts=(await api(childPath('/drafts'))).drafts;
+  if(section==='settings'&&isParent()){
+    const items=await api(childPath('/drafts'));
+    drafts=items.drafts;
+    generated=items.generated||[];
+  }
   paint();
 }
 
 function trainingScreen(){
   const m=moduleFor(session.module);
-  const title='<div class="section-head training-title"><div>'+icon(m.id)+'<span>'+stageLabels[session.mode]+'</span></div><h1>'+m.name+'</h1><p>'+m.desc+'</p></div>';
-  if(session.status!=='active'){
+  const title='<div class="section-head training-title"><h1>'+m.name+'</h1></div>';
+  if(session.status!=='active'&&!feedback){
     const {summary,status}=session;
     const follow=detail.today.tasks.find(t=>t.session?.id!==session.id&&(!t.session||t.session.status==='active'));
     return title+'<section class="card exercise result"><span class="result-icon">'+(status==='complete'?'✓':'≈')+'</span><h2>'+
-      (status==='complete'?'这一组完成了':status==='fatigue'?'好好休息一下':'已结束这组练习')+'</h2>'+
+      (status==='complete'?'本组完成':status==='fatigue'?'今天先休息':'本组已结束')+'</h2>'+
       (m.focus==='calm'?'':summary.valid?'<p>'+summary.independent+' / '+summary.valid+' 次独立完成 · '+summary.correct+' 次答对</p>':'<p>本组还没有有效作答。</p>')+
-      (session.mode==='train'&&session.last?.evidence?'<p>'+esc(session.last.evidence)+'</p>':'')+
-      '<div class="module-actions">'+(follow&&status!=='fatigue'&&!detail.today.rest?button('start','开始下一项 →','data-id="'+follow.id+'" data-scheduled="true"','primary'):'')+
+      '<div class="module-actions">'+(follow&&status!=='fatigue'&&!detail.today.rest?button('start','下一项','data-id="'+follow.id+'" data-scheduled="true"','primary'):'')+
       button('back-home','回到今日训练')+'</div></section>';
   }
-  const q=session.question;
-  const bar='<div class="exercise-progress"><span>第 '+(session.index+1)+' / '+session.total+' 项</span><progress max="'+session.total+'" value="'+session.index+'"></progress></div>';
-  const passage=q.passage?'<div class="passage">'+esc(q.passage)+'</div>':'';
+  const q=feedback?.question||session.question;
+  const number=(feedback?.index??session.index)+1;
+  const calibrating=q?.probe===true;
+  const bar='<div class="exercise-progress"><span>'+(calibrating?'定级 '+number:number+' / '+session.total)+'</span><progress max="'+session.total+'" value="'+session.index+'"></progress></div>';
+  const passage=q?.passage?'<div class="passage">'+esc(q.passage)+'</div>':'';
   let controls='';
   if(awaitingInput){
-    const hint=m.kind==='signal'?'图形出现后按规则行动。要等待时，什么也不用点。':m.kind==='memory'?'观察亮起的方格。全部亮完后，再按原来的顺序点。':m.desc+'。';
-    controls='<div class="task-entry"><h2>先看规则</h2><p>'+hint+'</p>'+button('begin','我准备好了','','primary')+'</div>';
+    const example=m.kind==='signal'?'<div class="exercise-foot">'+button('demo-hit','试点 '+esc(q?.prompt?.includes('★')?'★':'●'))+
+      '<span id="demo-result" role="status"></span></div>':'';
+    controls='<div class="task-entry"><h2>看规则</h2><p>'+esc(m.desc)+'。</p>'+example+button('begin','开始','','primary')+'</div>';
+  }else if(feedback){
+    const result=feedback.result;
+    const retry=feedback.question.retryPrompt&&result.error==='比较对象读反'&&!feedback.retried;
+    const options=retry&&feedback.retrying?'<div class="answer-list">'+q.options.map((value,i)=>button('correction-answer',esc(value),'data-option="'+i+'"','answer')).join('')+'</div>':'';
+    controls=bar+passage+'<h2 class="question" tabindex="-1" data-focus>'+esc(feedback.retrying?q.retryPrompt:q.prompt)+'</h2>'+
+      '<div class="feedback '+(result.correct?'positive':'')+'" role="status">'+
+      (feedback.issue?esc(feedback.issue):result.correct?'答对了':retry?'比较对象读反了':'看看原文依据')+'</div>'+
+      options+(result.evidence?'<details><summary>看依据</summary><p>'+esc(result.evidence)+'</p></details>':'')+
+      '<div class="exercise-foot">'+(retry&&!feedback.retrying?button('try-again','再试一次'):'')+
+      button('next-question',session.status==='active'?'下一题':'看结果','','primary')+'</div>';
+  }else if(!q){
+    controls=bar+'<p role="status" aria-live="polite">'+esc(readingFailure||'正在准备新题…')+'</p>'+
+      '<div class="exercise-foot">'+(readingFailure?button('prepare-reading','重试','','primary'):'')+button('back-home','先练别项')+'</div>';
   }else{
-    const last=session.last;
     let play='';
     if(m.kind==='grid'){
       play='<div class="play-grid" style="--cols:'+q.size+'">'+q.grid.map(value=>button('answer',value,'data-number="'+value+'"','cell')).join('')+'</div>';
     }else if(m.kind==='signal'){
-      play='<button class="signal-button" id="signal" data-action="hit" aria-label="看到目标，立即点击">'+esc(q.symbol)+'</button>';
+      play='<button class="signal-button" id="signal" data-action="hit" aria-label="看到目标，立即点击"'+(q.gap?' disabled':'')+'>'+esc(q.gap?'＋':q.symbol)+'</button>';
     }else if(m.kind==='memory'){
       play='<div class="play-grid memory-grid" style="--cols:3">'+Array.from({length:9},(_,i)=>button('memory-cell','<span class="sr-only">方格 '+(i+1)+'</span>','data-index="'+i+'" disabled','cell')).join('')+
-      '</div><div class="exercise-foot"><span id="activity-label" role="status">先看高亮的位置</span>'+button('memory-reset','重选','','plain')+'</div>';
+      '</div><div class="exercise-foot"><span id="activity-label" role="status">记住顺序</span>'+button('memory-reset','重选','','plain')+'</div>';
     }else if(m.kind==='path'){
-      play='<div class="play-grid track-grid" style="--cols:'+q.size+'">'+Array.from({length:q.size**2},(_,i)=>button('track-cell',q.walls.includes(i)?'×':i===0?'起':i===q.end?'到':'·',
-        'data-index="'+i+'" aria-label="'+(q.walls.includes(i)?'障碍':i===0?'起点':i===q.end?'终点':'格 '+(i+1))+'"'+(q.walls.includes(i)?' disabled':''),'cell'+(q.walls.includes(i)?' wall':i===0?' travelled':''))).join('')+
+      play='<div class="play-grid track-grid" style="--cols:'+q.size+'">'+Array.from({length:q.size**2},(_,i)=>button('track-cell',q.walls.includes(i)?'×':i===0?'起':i===q.end?'到':q.checkpoints?.includes(i)?q.checkpoints.indexOf(i)+1:'·',
+        'data-index="'+i+'" aria-label="'+(q.walls.includes(i)?'障碍':i===0?'起点':i===q.end?'终点':q.checkpoints?.includes(i)?'站点 '+(q.checkpoints.indexOf(i)+1):'格 '+(i+1))+'"'+(q.walls.includes(i)?' disabled':''),'cell'+(q.walls.includes(i)?' wall':i===0?' travelled':''))).join('')+
         '</div><div class="exercise-foot"><span id="activity-label">剩余 '+q.limit+' 步</span>'+button('track-reset','重来','','plain')+'</div>';
     }else if(m.kind==='tower'){
       play='<div class="tower-board">'+[0,1,2].map(i=>button('peg','<span class="sr-only">柱子 '+(i+1)+'</span>','data-index="'+i+'"','peg')).join('')+
@@ -260,15 +281,14 @@ function trainingScreen(){
       const stimulus=q.stimulus?'<div class="stimulus" style="color:'+esc(q.ink||'')+'">'+esc(q.stimulus)+'</div>':'';
       const hint=q.hint&&session.mode==='train'?'<div id="question-hint" hidden class="hint">'+esc(q.hint)+'</div>':'';
       play=passage+stimulus+'<div class="answer-list">'+q.options.map((value,i)=>button('answer',esc(value),'data-option="'+i+'"','answer')).join('')+'</div>'+
-        (hint?button('hint',session.support?'先看看解题提示':'看提示','',session.support?'secondary':'plain')+hint:'');
+        (hint?button('hint','提示','',session.support?'secondary':'plain')+hint:'');
     }
-    controls=bar+'<h2 class="question">'+esc(q.prompt)+'</h2>'+play+
-      (last&&m.kind!=='signal'&&m.kind!=='calm'?'<p class="feedback '+(last.valid&&last.correct?'positive':'')+'">'+
-        (last.valid?(last.correct?'上一步答对了。':'上一步需要再看看。'):'上一项因中断未计入。')+(last.evidence?' '+esc(last.evidence):'')+'</p>':'');
+    controls=bar+(m.kind==='memory'?'':'<h2 class="question" tabindex="-1" data-focus>'+esc(q.prompt)+'</h2>')+play;
   }
-  return title+'<section class="card exercise">'+controls+
-    '<div class="stop-row">'+button('back-home','稍后继续','','plain')+button('session-stop','跳过这组','data-fatigue="false"','plain')+
-    button('session-stop','我累了，今天先到这','data-fatigue="true"','plain')+'</div><div id="retry"></div></section>';
+  const mRule=(!awaitingInput&&q&&!feedback)?'<details><summary>看规则</summary><p>'+esc(m.desc)+'。</p></details>':'';
+  return title+'<section class="card exercise">'+controls+mRule+
+    '<div class="stop-row">'+(q||awaitingInput?button('back-home','稍后继续','','plain'):'')+button('session-stop','结束','data-fatigue="false"','plain')+
+    button('session-stop','今天先休息','data-fatigue="true"','plain')+'</div><div id="retry"></div></section>';
 }
 function trainingPendingKey(){
   return 'cg.pending.'+selected+'.'+session.id;
@@ -287,6 +307,7 @@ function readPending(){
 async function submitAnswer(answer,reason=invalid){
   if(busy||!session||session.status!=='active') return;
   const isRetry=answer===undefined;
+  const question=session.question;
   const data=isRetry?readPending():{answer,index:session.index,nonce:nonce(),hint:hinted,rt:performance.now()-startTime,invalid:reason};
   if(!data)return;
   if(!isRetry)writePending(data);
@@ -297,6 +318,11 @@ async function submitAnswer(answer,reason=invalid){
   try{
     const updated=await api(childPath('/sessions/'+session.id+'/answer'),data);
     sessionStorage.removeItem(trainingPendingKey());
+    const mod=moduleFor(updated.module);
+    if(question&&updated.mode==='train'&&mod.kind==='choice'&&mod.focus!=='attention'&&updated.module!=='switch'&&
+      updated.index===data.index+1&&updated.last?.valid) {
+      feedback={question,result:updated.last,index:data.index};
+    }
     session=updated;
     hinted=false;
     invalid=null;
@@ -306,7 +332,7 @@ async function submitAnswer(answer,reason=invalid){
   }catch(error){
     busy=false;
     const retry=$('#retry');
-    if(retry)retry.innerHTML='<p>这次作答已暂存，恢复连接后可以继续。</p>'+button('retry','重试提交','','primary')+button('back-home','返回首页');
+    if(retry)retry.innerHTML='<p>作答已保存，请重试提交。</p>'+button('retry','重试提交','','primary')+button('back-home','返回首页');
     notice(error.message==='Failed to fetch'?'连接已中断，作答已暂存。':error.message);
   }
 }
@@ -316,7 +342,12 @@ function wireTraining(){
   resetActivity=null;
   startTime=performance.now();
   const s=session;
-  if(s.status!=='active'||awaitingInput)return;
+  if(feedback) $('[data-focus]')?.focus?.();
+  if(s.status!=='active'||awaitingInput||feedback)return;
+  if(s.preparing){
+    if(!readingFailure) void prepareReading();
+    return;
+  }
   const pending=readPending();
   if(pending){
     submitAnswer(undefined);
@@ -324,9 +355,25 @@ function wireTraining(){
   }
   const q=s.question;
   switch(moduleFor(s.module).kind) {
-    case 'signal':
-      cycleTimer(()=>submitAnswer('wait'),q.deadline);
-      $('#signal').focus({preventScroll:true});
+    case 'signal': {
+      const stimulus=$('#signal');
+      const show=()=>{
+        stimulus.disabled=false;
+        stimulus.textContent=q.symbol;
+        stimulus.focus({preventScroll:true});
+        startTime=performance.now();
+        cycleTimer(()=>submitAnswer('wait'),q.deadline);
+      };
+      if(q.gap) cycleTimer(show,q.gap);
+      else show();
+      break;
+    }
+    case 'choice':
+      $('[data-focus]')?.focus?.({preventScroll:true});
+      if(q.exposure) cycleTimer(()=>{
+        const stimulus=$('.stimulus');
+        if(stimulus) stimulus.hidden=true;
+      },q.exposure);
       break;
     case 'memory': {
       const cells=[...app.querySelectorAll('[data-action="memory-cell"]')];
@@ -335,8 +382,12 @@ function wireTraining(){
       const flash=()=>{
         cells.forEach(el=>el.classList.remove('lit'));
         if(step===q.sequence.length){
-          cells.forEach(el=>el.disabled=false);
-          label.textContent='现在，按原顺序点击 '+q.sequence.length+' 个位置';
+          const play=()=>{
+            cells.forEach(el=>el.disabled=false);
+            label.textContent=q.prompt;
+          };
+          if(q.delay) cycleTimer(play,q.delay);
+          else play();
           return;
         }
         const cell=cells[q.sequence[step++]];
@@ -348,7 +399,7 @@ function wireTraining(){
         if(value===null){chosen=[];cells.forEach(el=>el.classList.remove('travelled'));return;}
         cells[value].classList.add('travelled');
         chosen.push(value);
-        if(chosen.length===q.sequence.length)submitAnswer(chosen);
+        if(chosen.length===q.sequence.length-(q.omit||0))submitAnswer(chosen);
       };
       break;
     }
@@ -366,14 +417,14 @@ function wireTraining(){
         cells.forEach((cell,i)=>cell.classList.toggle('travelled',route.includes(i)));
         $('#activity-label').textContent='剩余 '+(q.limit-route.length+1)+' 步';
         if(value===q.end)submitAnswer(route);
-        else if(route.length>q.limit)$('#activity-label').textContent='步数已用完，换一条路线试试。';
+        else if(route.length>q.limit)submitAnswer(route);
       };
       break;
     }
     case 'tower': {
       const pegs=[...app.querySelectorAll('[data-action="peg"]')];
-      let stacks, moves, from;
-      const reset=()=>{ stacks=[Array.from({length:q.disks},(_,i)=>q.disks-i),[],[]]; moves=[]; from=null; };
+      let stacks, moves, from, visitedMiddle;
+      const reset=()=>{ stacks=[Array.from({length:q.disks},(_,i)=>q.disks-i),[],[]]; moves=[]; from=null; visitedMiddle=false; };
       const render=()=>pegs.forEach((peg,i)=>{
         peg.classList.toggle('picked',from===i);
         peg.innerHTML='<span class="sr-only">柱子 '+(i+1)+'，'+stacks[i].length+' 个圆盘</span>'+stacks[i].map(d=>'<span class="disk" style="--disk:'+(28+d*13)+'%"></span>').join('');
@@ -391,9 +442,10 @@ function wireTraining(){
           }
           from=null;
         }
+        if(stacks[1].length===q.disks) visitedMiddle=true;
         render();
-        $('#activity-label').textContent='已移动 '+moves.length+' / '+q.limit+' 步';
-        if(stacks[2].length===q.disks||moves.length===q.limit)submitAnswer(moves);
+        $('#activity-label').textContent='剩余 '+(q.limit-moves.length)+' 步'+(q.via?' · '+(visitedMiddle?'移到右边':'先移到中间'):'');
+        if(((!q.via||visitedMiddle)&&stacks[2].length===q.disks)||moves.length===q.limit)submitAnswer(moves);
       };
       break;
     }
@@ -414,19 +466,54 @@ function wireTraining(){
     }
   }
 }
-async function start(id,scheduled,mode){
-  session=await api(childPath('/start'),{module:id,scheduled,mode,device:matchMedia('(pointer:coarse)').matches?'touch':'pointer'});
-  awaitingInput=true;
+async function prepareReading(retry=false){
+  if(!session?.preparing) return;
+  const key=session.id+':'+session.index;
+  if(preparingKey===key) return;
+  preparingKey=key;
+  const path=childPath('/sessions/'+session.id+'/prepare');
+  try{
+    let updated=await api(path,{background:true,retry});
+    while(updated.preparing&&!updated.readingIssue&&session?.id+':'+session?.index===key){
+      await new Promise(resolve=>setTimeout(resolve,850));
+      if(session?.id+':'+session?.index!==key) return;
+      updated=await api(path,{background:true});
+    }
+    if(session?.id+':'+session?.index!==key) return;
+    session=updated;
+    readingFailure=updated.readingIssue||'';
+  }catch(error){
+    if(session?.id+':'+session?.index!==key) return;
+    readingFailure=error.message||'新题暂时没准备好。';
+  }finally{
+    if(preparingKey===key) preparingKey='';
+    if(session?.id+':'+session?.index===key||session?.id===key.split(':')[0]) paint();
+  }
+}
+function ruleKey(s){ return 'cg.rule.'+selected+'.'+s.module+'.'+(s.rulesVersion||'1'); }
+function openSession(value,resume=false){
+  session=value;
+  feedback=null;
+  readingFailure='';
+  const kind=moduleFor(value.module).kind;
+  awaitingInput=!resume&&value.index===0&&!value.preparing&&
+    ['signal','grid','memory','path','tower','calm'].includes(kind)&&!sessionStorage.getItem(ruleKey(value));
   calmRemaining=120;
   cut=false;
   invalid=null;
   hinted=false;
   paint();
 }
+async function start(id,scheduled,mode){
+  const updated=await api(childPath('/start'),{module:id,scheduled,mode,device:matchMedia('(pointer:coarse)').matches?'touch':'pointer'});
+  openSession(updated);
+}
 function leave(){
   clearTimeout(timer);
   epoch++;
   session=null;
+  feedback=null;
+  readingFailure='';
   awaitingInput=false;
   invalid=null;
   hinted=false;
@@ -441,7 +528,8 @@ const actions={
   'month-next':()=>{month=nextDate(month+'-01',32).slice(0,7);panel='';return load('calendar');},
   date:d=>{panel='date:'+d.date;paint();},
   rest:async d=>{await api(childPath('/rest'),{date:d.date,rest:d.value==='true'});await load('calendar');},
-  review:async d=>{await api(childPath('/review'),{id:d.id,approve:d.approve==='true'});await load();notice(d.approve==='true'?'材料已加入练习。':'材料已弃用。');},
+  review:async d=>{await api(childPath('/review'),{id:d.id,approve:d.approve==='true'});await load();notice(d.approve==='true'?'审核已保存。':'材料已弃用。');},
+  'withdraw-reading':async d=>{await api(childPath('/review'),{id:d.id,withdraw:true});await load();notice('题目已撤回。');},
   'new-profile':()=>{panel='new';paint();},
   cycle:d=>{
     const inp=$('#cycle'),i=Number(d.index), chars=[...inp.value];
@@ -450,8 +538,20 @@ const actions={
     $('#cycle-chips').innerHTML=cycleChips(inp.value);
   },
   start:d=>start(d.id,d.scheduled==='true',d.mode),
-  resume:async d=>{session=await api(childPath('/sessions/'+d.id));awaitingInput=true;calmRemaining=120;cut=false;paint();},
-  begin:()=>{awaitingInput=false;paint();},
+  resume:async d=>openSession(await api(childPath('/sessions/'+d.id)),true),
+  begin:()=>{sessionStorage.setItem(ruleKey(session),'1');awaitingInput=false;paint();},
+  'demo-hit':()=>{$('#demo-result').textContent='看到目标时这样点。';},
+  'prepare-reading':()=>{readingFailure='';void prepareReading(true);paint();},
+  'next-question':()=>{feedback=null;paint();},
+  'try-again':()=>{feedback.retrying=true;paint();},
+  'correction-answer':async d=>{
+    const answer=feedback.question.options[Number(d.option)];
+    const correction=await api(childPath('/sessions/'+session.id+'/retry-answer'),{index:feedback.index,answer,nonce:nonce()});
+    feedback.retried=true;
+    feedback.retrying=false;
+    feedback.issue=correction.correct?'这次答对了':'再看原文依据';
+    paint();
+  },
   answer:d=>submitAnswer(d.option===undefined?Number(d.number):session.question.options[Number(d.option)]),
   hit:()=>submitAnswer('hit'),
   'memory-cell':d=>resetActivity?.(Number(d.index)),
@@ -467,6 +567,7 @@ const actions={
   'back-home':()=>{leave();return load('today');},
   'session-stop':async d=>{
     clearTimeout(timer);
+    feedback=null;
     session=await api(childPath('/sessions/'+session.id+'/stop'),{fatigue:d.fatigue==='true'});
     detail=await api(childPath());
     paint();
@@ -543,11 +644,12 @@ app.addEventListener('submit',async event=>{
   }finally{navigationBusy=false;submit.disabled=false;}
 });
 function interrupt(reason){
-  if(!session||session.status!=='active'||awaitingInput||busy)return;
+  if(!session||session.status!=='active'||awaitingInput||feedback||busy||!session.question)return;
   const kind=moduleFor(session.module).kind;
   if(kind==='signal'){awaitingInput=true;submitAnswer('wait',reason);}
   if(kind==='grid')invalid=reason;
   if(kind==='memory'){awaitingInput=true;submitAnswer([],reason);}
+  if(session.question.exposure) invalid=reason;
   if(kind==='calm'&&!cut)resetActivity?.();
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)interrupt('hidden');});

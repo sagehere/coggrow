@@ -1,20 +1,22 @@
+import { ageBand } from './rules.js';
+
 const moduleInfo = {
-  schulte:['舒尔特方格','按数字顺序点亮方格','attention','grid',3,5,6,.85,.62],
-  cpt:['持续注意','看到目标就点，其他图形等它消失','attention','signal',4,3,18,.86,.65],
-  go:['行动与等待','看到圆形就点，看到方形就等','attention','signal',4,3,18,.85,.66],
-  flanker:['中央箭头','只判断中间箭头的方向','attention','choice',3,3,10,.87,.65],
-  stroop:['颜色判断','看字体颜色，选择对应的颜色','attention','choice',3,3,10,.85,.65],
-  memory:['空间记忆','记住亮起的位置，按原顺序点回去','attention','memory',4,5,4,.82,.55],
-  search:['视觉搜索','在相似图形中找出目标','attention','choice',3,3,8,.86,.62],
-  reading:['段落理解','回到原文找出能支持答案的句子','reading','choice',5,3,4,.75,.50],
-  sentence:['句子理解','读清楚代词指谁、事情先后怎样','reading','choice',4,3,4,.75,.50],
-  cause:['因果推理','从线索中找出最能解释结果的原因','logic','choice',4,3,4,.75,.50],
-  math:['数学读题','先找条件和比较对象，再选出题目所求','math','choice',5,3,8,.75,.55],
-  model:['数量关系','用算式表示数量之间的关系','math','choice',5,3,4,.75,.55],
-  tracks:['轨道规划','绕开障碍，在步数限制内到站','logic','path',5,3,3,.80,.50],
-  matrix:['规律推理','观察行与列的变化，补上空格','logic','choice',4,3,4,.75,.50],
-  switch:['规则切换','看当轮提示，切换分类规则','logic','choice',4,3,8,.85,.60],
-  tower:['汉诺塔规划','每次移动一个圆盘，把它们全部移到右侧','logic','tower',5,3,1,.80,.50],
+  schulte:['舒尔特方格','按题目指定的数字点方格','attention','grid',3,6,6,.85,.62],
+  cpt:['持续注意','看到目标就点，其他图形等它消失','attention','signal',4,6,18,.86,.65],
+  go:['行动与等待','看到圆形就点，看到方形就等','attention','signal',4,6,18,.85,.66],
+  flanker:['中央箭头','只判断中间箭头的方向','attention','choice',3,6,10,.87,.65],
+  stroop:['颜色判断','看字体颜色，选择对应的颜色','attention','choice',3,6,10,.85,.65],
+  memory:['空间记忆','记住亮起的位置，再按给定方向点','attention','memory',4,6,4,.82,.55],
+  search:['视觉搜索','在相似图形中找出目标','attention','choice',3,6,8,.86,.62],
+  reading:['段落理解','回到原文找出能支持答案的句子','reading','choice',5,6,4,.75,.50],
+  sentence:['句子理解','读清楚代词指谁、事情先后怎样','reading','choice',4,6,4,.75,.50],
+  cause:['因果推理','从线索中找出最能解释结果的原因','logic','choice',4,6,4,.75,.50],
+  math:['数学读题','先找条件和比较对象，再选出题目所求','math','choice',5,6,8,.75,.55],
+  model:['数量关系','用算式表示数量之间的关系','math','choice',5,6,4,.75,.55],
+  tracks:['轨道规划','绕开障碍，在步数限制内到站','logic','path',5,6,3,.80,.50],
+  matrix:['规律推理','观察行与列的变化，补上空格','logic','choice',4,6,4,.75,.50],
+  switch:['规则切换','看当轮提示，切换分类规则','logic','choice',4,6,8,.85,.60],
+  tower:['汉诺塔规划','每次移动一个圆盘，小盘放在大盘上','logic','tower',5,6,1,.80,.50],
   calm:['呼吸练习','让呼吸自然，留意当下，想停时随时停','calm','calm',2,1,1,1,0],
   break:['离屏活动','放下屏幕，活动肩膀并看向远处','calm','calm',2,1,1,1,0]
 };
@@ -61,62 +63,91 @@ const pick = values => values[Math.floor(Math.random()*values.length)];
 function choice(prompt, answers, fields = {}) {
   return {prompt, correct:answers[0], options:shuffle(answers), ...fields};
 }
-function shortest(grid,start,end,size) {
-  const queue = [[start]];
-  const seen = new Set([start]);
-  for (const route of queue) {
-    const index = route.at(-1);
-    if(index===end) return route.length-1;
+function shortest(walls,start,end,size) {
+  const queue=[[start,0]];
+  const seen=new Set([start]);
+  for(const [index,distance] of queue) {
+    if(index===end) return distance;
     for(const next of [index-size,index+size,index-1,index+1]) {
-      if(next<0 || next>=size*size || Math.abs(Math.floor(next/size)-Math.floor(index/size))+Math.abs(next%size-index%size)!==1 || grid.includes(next) || seen.has(next)) continue;
-      seen.add(next); queue.push([...route,next]);
+      if(next<0||next>=size*size||!neighbors(index,next,size)||walls.includes(next)||seen.has(next)) continue;
+      seen.add(next);
+      queue.push([next,distance+1]);
     }
   }
   return Infinity;
 }
+function neighbors(a,b,size) {
+  return Math.abs(Math.floor(a/size)-Math.floor(b/size))+Math.abs(a%size-b%size)===1;
+}
+function routeDistance(walls,stops,size) {
+  return stops.slice(1).reduce((sum,stop,i)=>sum+shortest(walls,stops[i],stop,size),0);
+}
 export function makeQuestions(id, level, profile, mode='train', support=false, edition=0) {
   const fixed = mode!=='train';
-  const l = fixed?1:level;
+  const l=level;
   const railway = !fixed && profile.theme==='rail';
-  const ageBand = fixed?1:profile.ageMonths<120?0:profile.ageMonths<144?1:2;
+  const band=ageBand(profile.ageMonths);
   const question = (prompt,answers,other) => choice(prompt,answers,{...other});
   switch(id) {
     case 'schulte': {
-      const size = 3 + Math.min(l-1,4);
-      const values = shuffle(Array.from({length:size**2},(_,i)=>i+1));
-      return Array.from({length:size**2},(_,i)=>({prompt:'点数字 '+(i+1),grid:values,size,correct:i+1}));
+      const size=[3,4,5,5,6,6][l-1];
+      const order=Array.from({length:size**2},(_,i)=>i+1);
+      const values=shuffle(order);
+      const targets=l===4?[...order].reverse():l===6?order.flatMap((n,i)=>i%2===0?[order[i/2],order.at(-1-i/2)]:[]):order;
+      return targets.map(target=>({prompt:'点 '+target,grid:values,size,correct:target}));
     }
     case 'cpt': case 'go': {
-      const target = id==='cpt'?'★':'●';
-      return shuffle([...Array(16).fill(true),...Array(12).fill(false)]).map(match=>({
-        prompt:'看到 '+target+' 就点',symbol:match?target:pick(id==='cpt'?['◆','▲','■']:['■']),
-        correct:match?'hit':'wait',deadline:[2600,2200,1800][l-1],target:match
+      const cpt=id==='cpt';
+      const target=cpt?'★':'●';
+      const hits=(cpt?[10,9,8,8,7,6]:[18,20,22,22,24,24])[l-1];
+      const total=cpt?32:30;
+      return shuffle([...Array(hits).fill(true),...Array(total-hits).fill(false)]).map(match=>({
+        prompt:'看到 '+target+' 就点',symbol:match?target:pick(cpt?['☆','◆','▲','■']:['■']),
+        correct:match?'hit':'wait',deadline:[1750,1500,1310,1140,1000,850][l-1],
+        gap:250+Math.floor(Math.random()*(180+l*55)),target:match
       }));
     }
-    case 'flanker':
-      return Array.from({length:12},(_,i)=>{
-        const right = Math.random()<.5; const inner = right?'→':'←';
-        const outer = (l===1?i%3===0:l===2?i%3!==0:true)?(right?'←':'→'):inner;
-        return question('中间箭头指向哪边？',[right?'右':'左',right?'左':'右'],{stimulus:outer.repeat(2)+inner+outer.repeat(2),options:['左','右']});
+    case 'flanker': {
+      const conflicts=shuffle(Array.from({length:12},(_,i)=>i<[3,5,7,8,9,10][l-1]));
+      return conflicts.map(conflict=>{
+        const right=Math.random()<.5;
+        const inner=right?'→':'←';
+        const outer=conflict?(right?'←':'→'):inner;
+        return question('中间箭头朝哪边？',[right?'右':'左',right?'左':'右'],{
+          stimulus:outer.repeat(2)+inner+outer.repeat(2),options:['左','右'],exposure:[0,0,1250,1000,850,700][l-1]
+        });
       });
+    }
     case 'stroop': {
-      const colors = [['红','#b62942'],['蓝','#2457ae'],['绿','#287633'],['紫','#7448a1']].slice(0,l+1);
-      return Array.from({length:12},()=>{
-        const ink = pick(colors); const word = l===1?pick(colors):pick(colors.filter(c=>c!==ink));
-        return question('这个字用什么颜色写的？',[ink[0],...colors.filter(c=>c!==ink).map(c=>c[0])],{stimulus:word[0],ink:ink[1]});
+      const colors=[['红','#b62942'],['蓝','#2457ae'],['绿','#287633'],['紫','#7448a1']].slice(0,Math.min(l+1,4));
+      const conflicts=shuffle(Array.from({length:12},(_,i)=>i<[3,6,7,8,9,10][l-1]));
+      return conflicts.map(conflict=>{
+        const ink=pick(colors);
+        const word=conflict?pick(colors.filter(c=>c!==ink)):ink;
+        return question('字是什么颜色？',[ink[0],...colors.filter(c=>c!==ink).map(c=>c[0])],{
+          stimulus:word[0],ink:ink[1],exposure:[0,0,1300,1050,850,700][l-1]
+        });
       });
     }
     case 'memory':
-      return Array.from({length:4},()=> {
-        const sequence = shuffle([0,1,2,3,4,5,6,7,8]).slice(0,l+1);
-        return {prompt:'按顺序点亮刚才的位置',sequence,correct:sequence};
+      return Array.from({length:4},()=>{
+        const sequence=shuffle([0,1,2,3,4,5,6,7,8]).slice(0,[2,3,4,3,4,5][l-1]);
+        const reverse=l>=4, omit=l===6?1:0;
+        const correct=(reverse?[...sequence].reverse():sequence).slice(0,sequence.length-omit);
+        return {prompt:omit?'倒着点，跳过最先亮的位置':reverse?'倒着点':'按顺序点',
+          sequence,correct,reverse,omit,delay:[0,250,450,600,850,1200][l-1]};
       });
     case 'search':
       return Array.from({length:10},()=>{
-        const correct = 1+Math.floor(Math.random()*4);
-        const symbols = ['◇','△','○','□'];
-        return question('◆ 出现在哪一行？',[correct,...[1,2,3,4].filter(n=>n!==correct)],{
-          stimulus:Array.from({length:4},(_,i)=>Array.from({length:3+l},(_,j)=>i===correct-1&&j===l?'◆':pick(symbols)).join('　')).join('\n'), options:[1,2,3,4]});
+        const rows=l>=4?5:4, cols=Math.min(7,3+l);
+        const target=pick(l<3?['◆','▲']:['◈','▲','●']);
+        const correct=1+Math.floor(Math.random()*rows), column=Math.floor(Math.random()*cols);
+        const symbols=l<3?['◇','△','○','□']:target==='◈'?['◇','◆','◎']:target==='▲'?['△','◬','▴']:['○','◉','◌'];
+        const positions=Array.from({length:rows},(_,i)=>i+1);
+        return question(target+' 在哪一行？',[correct,...positions.filter(n=>n!==correct)],{
+          stimulus:Array.from({length:rows},(_,i)=>Array.from({length:cols},(_,j)=>i===correct-1&&j===column?target:pick(symbols)).join(' ')).join('\n'),
+          options:positions
+        });
       });
     case 'sentence': case 'reading': case 'cause': {
       const isSentence=id==='sentence';
@@ -125,65 +156,93 @@ export function makeQuestions(id, level, profile, mode='train', support=false, e
         : (fixed?(edition%2?[16,17,20,21]:[8,9,10,11]):[0,1,2,3]);
       return shuffle(pool).map((i)=>{
         const [base,prompt,a,b,c,d,evidence] = passages[i];
-        const passage = (l===1 && ageBand===0) || fixed ? base : base + (
-          l===3||ageBand===2?' 旁边另有一份昨天的值日记录，可以稍后再核对。':' 同学们把这件事记在了观察本上。');
+        const passage = (l===1 && band.level===1) || fixed ? base : base + (
+          l>=3?' 旁边另有一份昨天的值日记录，可以稍后再核对。':' 同学们把这件事记在了观察本上。');
         const ask = id==='reading' && l>1 ? '哪句话最能支持你对这件事的理解？' : prompt;
         return question(ask,id==='reading'&&l>1?[evidence,b,c,d]:[a,b,c,d],{passage, evidence,
           hint:'回到开头和结尾，圈出发生变化的那件事。',error:'证据或关系选择有误'});
       });
     }
     case 'math': case 'model':
-      return shuffle(Array.from({length:4},(_,i)=>i)).flatMap((i)=>{
-        const small = Math.max(2,profile.grade || 4);
-        const a = (mode==='check'?22:mode==='baseline'?12:6)+i*(small+1)+Math.floor(Math.random()*3);
-        const b = 2+i+l; const extra = 1+(i%3);
-        const multistep = l===3 && profile.scope==='multi-step';
-        const [one,two,thing] = fixed?['手工组','绘画组','盒彩纸']:railway?['甲站','乙站','节车厢']:['一组','二组','本图书'];
-        const statement = one+'有 '+a+' '+thing+'，'+two+'比'+one+'多 '+b+' '+thing+'。';
-        const passage = statement + (l>1?' 桌上另外有 '+extra+' 支笔。':'')+(multistep?' 上午又从'+two+'取走 '+extra+' '+thing+'。':'');
-        const asked = multistep?two+'现在有多少'+thing+'？':two+'有多少'+thing+'？';
-        const common = { passage:passage+' '+asked, hint:'先标记谁和谁在比较，再找“多几”和题末问句。' };
+      return shuffle([0,1,2,3]).flatMap(i=>{
+        const a=16+i*Math.min(9,profile.grade||4)+Math.floor(Math.random()*3);
+        const b=2+i+l, extra=1+i%3;
+        const older=band.level>=3;
+        const [one,two,thing]=railway?['甲站','乙站','节车厢']:
+          older?pick([['甲仓','乙仓','箱货物'],['甲组','乙组','份样本']]):
+          pick([['甲组','乙组','本图书'],['甲队','乙队','张卡片']]);
+        const reverse=l>=4&&i%2===0;
+        const known=reverse?two:one, target=reverse?one:two;
+        const enough=l<6||i%3!==0;
+        const move=l>=3&&profile.scope==='multi-step';
+        const chain=move&&l>=5;
+        const base=enough?known+'有 '+a+' '+thing+'。':'两组的原有数量都未记录。';
+        const relation=two+'比'+one+'多 '+b+' '+thing+'。';
+        const update=move?' 后来从'+target+'取走 '+extra+' '+thing+'。':'';
+        const addition=chain?' 之后又补入 '+(extra+1)+' '+thing+'。':'';
+        const distraction=l>=2?' 旁边还有 '+(extra+2)+' 张登记表。':'';
+        const ask=target+(move?'现在':'原来')+'有多少'+thing+'？';
+        const passage=base+relation+update+addition+distraction;
+        const common={passage:passage+' '+ask,hint:'圈出比较的两方，再看题目问谁。'};
         if(id==='model'){
-          const formula = multistep?a+' + '+b+' − '+extra:a+' + '+b;
-          return [question('哪个算式对应所求数量？',[formula,a+' − '+b,b+' − '+a,a+' × '+b],
-            {...common,evidence:'正确关系为 '+formula+'，结果是 '+(a+b-(multistep?extra:0))+' '+thing+'。',error:'数量关系选择有误'})];
+          const core=a+(reverse?' − ':' + ')+b;
+          const formula=core+(move?' − '+extra:'')+(chain?' + '+(extra+1):'');
+          const answers=enough?[formula,reverse?a+' + '+b:a+' − '+b,b+' − '+a,'信息不足']:
+            ['信息不足',a+' − '+b,a+' + '+b,b+' − '+a];
+          return [question('怎样列式？',answers,{...common,evidence:enough?'数量关系是 '+formula+'。':'缺少任一组的原有数量。',error:'数量关系选择有误'})];
         }
-        return [
-          question('根据哪组条件才能解题？',[one+'有 '+a+' '+thing+'，'+two+'比'+one+'多 '+b+' '+thing+(multistep?'，再从'+two+'取走 '+extra+' '+thing:''),
-            two+'有 '+a+' '+thing+'，'+one+'比'+two+'多 '+b+' '+thing, '只知道多 '+b+' '+thing, '只需要知道一开始有 '+a+' '+thing],
-          {...common,evidence:statement+(multistep?' 还需要减去后来取走的数量。':''),error:'找条件有误', comparison:two+'有 '+a+' '+thing+'，'+one+'比'+two+'多 '+b+' '+thing}),
-          question('题目要你求什么？',[asked,one+'原来有多少'+thing+'？','两边相差多少'+thing+'？','一共有多少'+thing+'？'],
-          {...common,evidence:'题目最后问的是“'+asked+'”',error:'识别所求有误'})
-        ];
+        const comparison=one+'比'+two+'多 '+b+' '+thing;
+        const first=l>=3
+          ? question('原来谁更多？',[two,one,'一样多','无法比较'],{...common,evidence:relation,error:'比较关系有误',comparison:one,retryPrompt:two+'比'+one+'多。谁更多？'})
+          : question('哪条是题里给的比较条件？',[relation.slice(0,-1),comparison,'两组一样多','没有比较条件'],
+            {...common,evidence:relation,error:'找条件有误',comparison,retryPrompt:'读完比较句，再选条件。'});
+        return [first,question(l>=6?'要得到所求，还缺条件吗？':'题目求什么？',
+          l>=6?[enough?'条件够用':'缺少原有数量',enough?'缺少原有数量':'条件够用','缺少比较差','缺少登记表数量']:
+            [ask,known+'原来有多少'+thing+'？','相差多少'+thing+'？','一共有多少'+thing+'？'],
+          {...common,evidence:l>=6?(enough?'已知一组的原有数量与两组的差。':'已知比较差，还需要一组的原有数量。'):'题目最后问的是“'+ask+'”',error:'识别所求或必要条件有误'})];
       });
     case 'tracks':
       return Array.from({length:3},()=>{
-        const size=l+3; const last=size*size-1;
-        const obstacles=shuffle(Array.from({length:last-1},(_,i)=>i+1));
+        const size=l>=4?6:l+3, end=size*size-1;
+        const stops=shuffle(Array.from({length:end-1},(_,i)=>i+1));
+        const checkpoints=stops.slice(0,[0,0,0,1,1,2][l-1]);
+        const waypoints=[0,...checkpoints,end];
         const walls=[];
-        for(const candidate of obstacles){
+        for(const candidate of stops){
           if(walls.length>=l+3) break;
+          if(checkpoints.includes(candidate)) continue;
           const next=[...walls,candidate];
-          if(shortest(next,0,last,size)<=2*(size-1)+2) walls.push(candidate);
+          if(Number.isFinite(routeDistance(next,waypoints,size))) walls.push(candidate);
         }
-        return {prompt:'到达终点，尽量少走',size,walls,end:last,limit:shortest(walls,0,last,size)+2};
+        return {prompt:checkpoints.length?'按编号经过站点，再到终点':'到终点，尽量少走',size,walls,end,checkpoints,
+          limit:routeDistance(walls,waypoints,size)+(l>=5?0:2)};
       });
     case 'matrix':
       return Array.from({length:5},(_,i)=>{
-        const a=i+1+(mode==='check'?8:0), b=l+1, c=l===3?3:1, n=a+2*b+2*c;
-        return question('按行与列的规律补上最后一格',[n,n+1,n-b,n+b+1],{
-          stimulus:[0,1,2].map(r=>[0,1,2].map(col=>r===2&&col===2?'？':a+r*b+col*c).join('　')).join('\n'),
-          evidence:'每向右一格加 '+c+'，每向下一格加 '+b+'。',error:'行列规律选择有误'});
+        const a=i+1+Math.floor(Math.random()*7), b=2+Math.floor(Math.random()*5), c=l+1;
+        const value=(r,col)=>l>=5?(a+r*b)*(col+c):a+r*b+col*c+(l>=3?r*col*(l-2):0);
+        const n=value(2,2);
+        return question('填入缺少的数字',[n,n+1,n-b,n+b+1],{
+          stimulus:[0,1,2].map(r=>[0,1,2].map(col=>r===2&&col===2?'？':value(r,col)).join('　')).join('\n'),
+          evidence:l>=5?'同一行按它的第一个因数递增，不同行的这个因数相差 '+b+'。':
+            l>=3?'同时观察每行的步长，以及下一行步长增加了多少。':'向右加 '+c+'，向下加 '+b+'。',
+          error:'行列规律选择有误'});
       });
-    case 'switch':
+    case 'switch': {
+      let byShape=Math.random()<.5;
       return Array.from({length:12},(_,i)=>{
         const shape=pick(['圆形','三角形']), ink=pick(['红','#2457ae']);
-        const byShape=l===1?i<6:l===2?Math.floor(i/2)%2===0:i%2===0;
+        if(i>0&&(l===1?i===6:Math.random()<.15+.08*l)) byShape=!byShape;
         const red=ink==='红';
         return question(byShape?'按形状选择':'按颜色选择',byShape?[shape, shape==='圆形'?'三角形':'圆形']:
           [red?'红色':'蓝色',red?'蓝色':'红色'],{stimulus:shape==='圆形'?'●':'▲',ink:red?'#b62942':ink});
       });
-    case 'tower': return [{prompt:'把圆盘全部移到最右边',disks:l+2,limit:2**(l+2)+l}];
+    }
+    case 'tower': {
+      const disks=[3,4,5,3,4,5][l-1], via=l>=4;
+      return [{prompt:via?'先把所有圆盘移到中间，再移到右边':'把所有圆盘移到右边',
+        disks,via,limit:(2**disks-1)*(via?2:1)+(l>=5?0:2)}];
+    }
     case 'calm': case 'break': return [{prompt:modules[id].desc, correct:'done'}];
     default: throw Error('未知训练');
   }
@@ -191,19 +250,25 @@ export function makeQuestions(id, level, profile, mode='train', support=false, e
 export function score(question, kind, answer) {
   if(kind==='path'){
     if(!Array.isArray(answer)||answer[0]!==0||answer.at(-1)!==question.end||answer.length-1>question.limit) return false;
-    return answer.every((cell,i)=>Number.isInteger(cell)&&cell>=0&&cell<=question.end&&!question.walls.includes(cell)&&(!i||
-      Math.abs(Math.floor(cell/question.size)-Math.floor(answer[i-1]/question.size))+Math.abs(cell%question.size-answer[i-1]%question.size)===1));
+    if(!answer.every((cell,i)=>Number.isInteger(cell)&&cell>=0&&cell<=question.end&&!question.walls.includes(cell)&&
+      (!i||neighbors(cell,answer[i-1],question.size)))) return false;
+    const checkpoints=question.checkpoints||[];
+    let visited=0;
+    for(const cell of answer) if(cell===checkpoints[visited]) visited++;
+    return visited===checkpoints.length;
   }
   if(kind==='tower'){
     const pegs=[Array.from({length:question.disks},(_,i)=>question.disks-i),[],[]];
     if(!Array.isArray(answer)||answer.length>question.limit) return false;
+    let visitedMiddle=false;
     for(const move of answer){
       if(!Array.isArray(move)||move.length!==2||!pegs[move[0]]||!pegs[move[1]]||move[0]===move[1]) return false;
       const from=pegs[move[0]],to=pegs[move[1]];
       if(!from.length||to.at(-1)<from.at(-1)) return false;
       to.push(from.pop());
+      if(pegs[1].length===question.disks) visitedMiddle=true;
     }
-    return pegs[2].length===question.disks;
+    return (!question.via||visitedMiddle)&&pegs[2].length===question.disks;
   }
   return JSON.stringify(question.correct)===JSON.stringify(answer);
 }
