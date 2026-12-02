@@ -182,7 +182,6 @@ function settingsScreen(){
 function aiScreen(){
   const pending=drafts.filter(d=>d.status==='pending');
   return '<section class="card"><h2>阅读材料</h2><p>'+(bootstrap.ai?'做题时自动生成。发现错题可在这里撤回。':'请配置 AI 服务以自动准备新题。')+'</p>'+
-    (bootstrap.ai?'<form id="draft"><label>训练类型<select name="module"><option value="reading">段落理解</option><option value="sentence">句子理解</option><option value="cause">因果推理</option></select></label>'+saveButton('生成待审材料')+'<p id="draft-status" role="status" hidden></p></form>':'')+
     generated.map(item=>'<details><summary>'+moduleFor(item.module).name+(item.withdrawn?' · 已撤回':'')+'</summary><p>'+esc(item.body.passage)+'</p><p><strong>'+esc(item.body.prompt)+'</strong></p><p>'+
       esc(item.body.options.join(' / '))+'</p><p>答案 '+esc(item.body.correct)+'</p><p>'+esc(item.body.evidence)+'</p>'+
       (item.withdrawn?'':button('withdraw-reading','撤回题目','data-id="'+item.id+'"','plain'))+'</details>').join('')+
@@ -625,23 +624,11 @@ app.addEventListener('submit',async event=>{
       panel='code:'+(await api(childPath('/access'),data)).code;paint();
     }else if(form.id==='observation'){
       await api(childPath('/observation'),data);await load();notice('观察记录已保存。');
-    }else if(form.id==='draft'){
-      const status=$('#draft-status');
-      status.textContent='正在生成待审材料…';
-      status.hidden=false;
-      await api(childPath('/drafts'),data);
-      await load();
-      notice('材料已生成，可以审核。');
     }else if(form.id==='delete'){
       await api(childPath('/delete'),data);selected=null;detail=null;await load('today');notice('档案已删除。');
     }
-  }catch(error){
-    const status=form.id==='draft'&&$('#draft-status');
-    if(status){
-      status.textContent=error.message;
-      status.hidden=false;
-    }else notice(error.message);
-  }finally{navigationBusy=false;submit.disabled=false;}
+  }catch(error){notice(error.message);}
+  finally{navigationBusy=false;submit.disabled=false;}
 });
 function interrupt(reason){
   if(!session||session.status!=='active'||awaitingInput||feedback||busy||!session.question)return;

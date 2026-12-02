@@ -8,7 +8,6 @@ test('page script paints today, calendar, report and parent settings with API re
   const listeners={};
   const el={innerHTML:'',addEventListener:(name,handler)=>{listeners[name]=handler;}};
   const store=new Map();
-  const draftStatus={hidden:true};
   const profile={id:'test-child',name:'小岚',birth:'2016-03-25',ageMonths:124,grade:4,scope:'comparison'};
   const detail={profile,today:{date:'2026-08-02',cycle:1,rest:false,tasks:[{id:'math',minutes:5}]},config:{
     cycle:'11011010',focus:'math',minutes:15,anchor:'2026-08-01',stageStart:'2026-08-01',longGoal:'读清条件'
@@ -24,12 +23,14 @@ test('page script paints today, calendar, report and parent settings with API re
     }}
   };
   const context=createContext({
-    document:{querySelector:selector=>selector==='#app'?el:selector==='#draft-status'?draftStatus:{},addEventListener(){}},window:{addEventListener(){}},
+    document:{querySelector:selector=>selector==='#app'?el:{},addEventListener(){}},window:{addEventListener(){}},
     navigator:{},sessionStorage:{setItem:(key,value)=>store.set(key,value),getItem:key=>store.get(key)},
-    FormData:class { *[Symbol.iterator](){yield ['module','sentence'];} },
-    fetch:async (path,init)=>init?.method==='POST'&&path.endsWith('/drafts')
-      ? {ok:false,json:async()=>({error:'模型服务拒绝了访问（HTTP 401）。'})}
-      : {ok:Object.hasOwn(replies,path),json:async()=>replies[path]??{error:'未预期的请求'}},
+    fetch:async (path,init)=>{
+      const reading={id:'r1',module:'reading',mode:'train',status:'active',index:0,total:4,preparing:true};
+      if(path.endsWith('/prepare')) return {ok:true,json:async()=>({...reading,readingIssue:'模型服务拒绝了访问（HTTP 401）。'})};
+      if(path.endsWith('/start')&&JSON.parse(init.body).module==='reading') return {ok:true,json:async()=>reading};
+      return {ok:Object.hasOwn(replies,path),json:async()=>replies[path]??{error:'未预期的请求'}};
+    },
     matchMedia:()=>({matches:false}),
     setTimeout,clearTimeout,performance,Intl,Date
   });
@@ -46,15 +47,16 @@ test('page script paints today, calendar, report and parent settings with API re
   await click('[data-nav]',{nav:'settings'});
   assert.match(el.innerHTML,/读清条件/);
   assert.match(el.innerHTML,/已学数学范围/);
-  assert.match(el.innerHTML,/id="draft-status"/);
-  const submit={disabled:false};
-  await listeners.submit({preventDefault(){},target:{id:'draft',querySelector:()=>submit}});
-  assert.equal(draftStatus.hidden,false);
-  assert.match(draftStatus.textContent,/HTTP 401/);
-  assert.equal(submit.disabled,false);
+  assert.match(el.innerHTML,/做题时自动生成/);
+  assert.doesNotMatch(el.innerHTML,/生成待审材料/);
   await click('[data-nav]',{nav:'today'});
   await click('[data-action]',{action:'start',id:'math',scheduled:'true'});
   assert.match(el.innerHTML,/看规则/);
   assert.doesNotMatch(el.innerHTML,/我准备好了/);
   assert.match(el.innerHTML,/题目要你求什么/);
+  await click('[data-nav]',{nav:'today'});
+  await click('[data-action]',{action:'start',id:'reading'});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(el.innerHTML,/HTTP 401/);
+  assert.match(el.innerHTML,/先练别项/);
 });

@@ -33,7 +33,7 @@ function mockModel() {
       })}}]});
     }
     id++;
-    if(input.theme.includes('铁路')&&input.grade===12) return new Response('',{status:429});
+    if(input.grade===11) return new Response('',{status:429});
     const number=id;
     const length=input.minimum+8;
     const prefix=id===1?'双解样本':input.age;
@@ -92,6 +92,12 @@ test('fresh reading via scheduled and library starts, parallel requests, moderat
     }
     assert.fail('Question did not become available');
   }
+  const limited=await api('/children',{name:'限流测试',birth:birthday(16),grade:11},201);
+  const limitedPath='/child/'+limited.id;
+  const denied=await api(limitedPath+'/start',{module:'cause'});
+  const unavailable=await api(limitedPath+'/sessions/'+denied.id+'/prepare',{},503);
+  assert.match(unavailable.error,/HTTP 429/);
+  assert.equal((await api(limitedPath+'/sessions/'+denied.id)).question,undefined);
   const advanced='/child/'+accounts.at(-1)[0];
   const initialGame=await api(advanced+'/start',{module:'search'});
   assert.equal(initialGame.level,4);
