@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { modules, makeQuestions, score } from './content.js';
 import { AiGenerationError, aiConfigured, generateReading } from './ai.js';
-import { readingBank, readingCount, readingModules } from './reading.js';
+import { nextMidnight, readingBank, readingCount, readingModules } from './reading.js';
 import { adaptation, ageBand, ageInMonths, initialLevel, maxTrainingAge, cycleDay, cycleDefault, dayKey, dayOffset, daysBetween, focusLabels, ruleVersion, tasksFor, validDate } from './rules.js';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS trial_retries (
   session TEXT REFERENCES sessions(id) ON DELETE CASCADE, idx INTEGER, nonce TEXT, info TEXT,
   PRIMARY KEY(session,idx), UNIQUE(session,nonce),
   FOREIGN KEY(session,idx) REFERENCES trials(session,idx) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS reading_daily (
+  child TEXT NOT NULL REFERENCES children(id) ON DELETE CASCADE, date TEXT NOT NULL, module TEXT NOT NULL,
+  count INTEGER NOT NULL, failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(child,date,module)
 );
 CREATE TABLE IF NOT EXISTS reading_budget (
   child TEXT REFERENCES children(id) ON DELETE CASCADE, date TEXT, used INTEGER, PRIMARY KEY(child,date)
@@ -118,7 +122,13 @@ tx(()=>{
   if(!all("PRAGMA table_info(sessions)").some(col=>col.name==='rules_version')){
     db.exec("ALTER TABLE sessions ADD COLUMN rules_version TEXT NOT NULL DEFAULT '1'");
   }
-  db.exec('PRAGMA user_version = 3');
+  if(!all("PRAGMA table_info(reading_items)").some(col=>col.name==='ready_date')){
+    db.exec('ALTER TABLE reading_items ADD COLUMN ready_date TEXT');
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS reading_stock_by_day
+    ON reading_items(child,module,mode,band,grade,tier,ready_date,created)
+    WHERE session IS NULL AND withdrawn IS NULL;
+    PRAGMA user_version = 4;`);
 });
 const bank=readingBank({all,get,run,tx,today});
 const preparations=new Map();
@@ -205,6 +215,15 @@ function viewSession(s,results){
     last:s.mode==='check'?null:result&&{correct:result.correct,valid:result.valid,evidence:result.evidence,error:result.error},
     summary:s.status==='active'?undefined:{valid:valid.length,correct:valid.filter(r=>r.correct).length,independent:valid.filter(r=>r.correct&&!r.hint).length},
     title:mod.name};
+}
+function withReadingStock(current,profile,child){
+  if(!current.preparing||!readingModules.has(current.module)) return current;
+  const session=getSession(current.id,child);
+  if(!session||!bank.claim(child,session,profile,current.index)){
+    return preparations.get(current.id+':'+current.index)?.running
+      ?{...current,readingGenerating:true}:current;
+  }
+  return viewSession(getSession(current.id,child));
 }
 function metrics(row){
   const data=all(`SELECT t.info FROM trials t WHERE t.session=? AND NOT EXISTS
@@ -359,7 +378,7 @@ async function api(req,res,url){
     if(mode!=='train'&&mod.focus==='calm') fail(400,'该活动可直接开始练习。');
     const scheduled=input.scheduled===true && mode==='train';
     const current=today();
-    return respond(res,tx(()=>{
+    const opened=tx(()=>{
       const available=dayView(child,current,scheduled);
       const task=available.tasks.find(t=>t.id===mod.id);
       if(scheduled && !task) fail(409,'今日安排已更新，请返回首页。');
@@ -387,54 +406,44 @@ async function api(req,res,url){
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,id,child,current,mod.id,mode,level,+support,
         input.device==='touch'?'touch':input.device==='keyboard'?'keyboard':'pointer',json(questions),now(),null,'active',+scheduled,ruleVersion);
       return viewSession(getSession(id,child));
-    }));
+    });
+    return respond(res,withReadingStock(opened,profile,child));
   }
   const sessionRoute=sub.match(/^\/sessions\/([a-f0-9-]+)(\/(answer|stop|prepare|retry-answer))?$/);
   if(sessionRoute){
     const [,id,,action]=sessionRoute;
     const initial=getSession(id,child);
     if(!initial) fail(404,'找不到这次训练。');
-    if(method==='GET'&&!action) return respond(res,viewSession(initial));
+    if(method==='GET'&&!action) return respond(res,withReadingStock(viewSession(initial),profile,child));
     if(method!=='POST'||!action) fail(405,'请求方式有误。');
     const input=await body(req);
     if(action==='prepare'){
-      const current=viewSession(initial);
+      const current=withReadingStock(viewSession(initial),profile,child);
       if(!current.preparing||!readingModules.has(initial.module)) return respond(res,current);
-      if(input.background===true){
-        const key=id+':'+current.index;
-        let state=preparations.get(key);
-        if(!state||input.retry===true&&state.issue){
-          state={running:true};
-          if(preparations.size>=128){
-            for(const [oldKey,old] of preparations){
-              if(!old.running) preparations.delete(oldKey);
-              if(preparations.size<96) break;
-            }
+      const key=id+':'+current.index;
+      let state=preparations.get(key);
+      if(input.manual===true&&input.index===current.index&&!state?.running){
+        if(preparations.size>=128){
+          for(const [oldKey,old] of preparations){
+            if(!old.running) preparations.delete(oldKey);
+            if(preparations.size<96) break;
           }
-          preparations.set(key,state);
-          void bank.prepare(profile,initial,current.index).then(()=>{
-            const updated=getSession(id,child);
-            if(!updated||!viewSession(updated).preparing) preparations.delete(key);
-            else state.issue='新题暂时没准备好，请重试。';
-          }).catch(error=>{
-            state.issue=error instanceof AiGenerationError?error.message:'新题暂时没准备好，请重试。';
-            if(!(error instanceof AiGenerationError)) console.error(error);
-          }).finally(()=>{state.running=false;});
         }
-        const issue=state.issue&&(parent?state.issue:'新题暂时没准备好，请重试或先练别项。');
-        return respond(res,{...current,readingIssue:issue});
+        state={running:true};
+        preparations.set(key,state);
+        const pending=state;
+        void bank.manual(profile,initial,current.index).then(()=>{
+          preparations.delete(key);
+        }).catch(error=>{
+          pending.issue=error instanceof AiGenerationError?error.message:'生成失败，请重试。';
+          if(!(error instanceof AiGenerationError)) console.error(error);
+        }).finally(()=>{pending.running=false;});
       }
-      try{
-        await bank.prepare(profile,initial,current.index);
-        const updated=getSession(id,child);
-        if(!updated) fail(404,'找不到这次训练。');
-        return respond(res,viewSession(updated));
-      }catch(error){
-        if(error instanceof AiGenerationError) fail(503,parent?error.message:'新题暂时没准备好，请重试或先练别项。');
-        throw error;
-      }
+      const issue=state?.issue&&(parent?state.issue:'这次没生成新题，请重试或先练别项。');
+      return respond(res,{...current,readingGenerating:!!state?.running,
+        readingIssue:issue||(!state?.running?'新题已用完，可以手动生成。':undefined)});
     }
-    return respond(res,tx(()=>{
+    const updated=tx(()=>{
       const session=getSession(id,child);
       if(action==='retry-answer'){
         if(session.mode!=='train'||session.module!=='math'||!Number.isInteger(input.index)||
@@ -494,7 +503,8 @@ async function api(req,res,url){
             evidence:[{n:trials.length,independent:right}]}));
       }else if(idx+1===presented.length) finish(fresh);
       return viewSession(getSession(id,child));
-    }));
+    });
+    return respond(res,action==='answer'?withReadingStock(updated,profile,child):updated);
   }
   if(!parent) fail(403,'这一项需要家长账号。');
   if(sub==='/drafts'&&method==='GET'){
@@ -626,5 +636,36 @@ const server=createServer(async(req,res)=>{
     else res.end();
   }
 });
-server.listen(Number(process.env.PORT||3000),'0.0.0.0',()=>console.log('CogGrow listening on '+server.address().port));
-for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>server.close(()=>{db.close();process.exit(0);}));
+let readingTimer, dailyRun, closing=false;
+function queueDailyReading(){
+  if(closing) return;
+  const date=today();
+  readingTimer=setTimeout(queueDailyReading,nextMidnight(timezone)-Date.now());
+  readingTimer.unref();
+  if(!aiConfigured()) return;
+  const previous=dailyRun;
+  dailyRun=(async()=>{
+    await previous;
+    if(closing||today()!==date) return;
+    const work=all('SELECT id,profile FROM children').flatMap(row=>{
+      const profile=parse(row.profile);
+      const ageMonths=ageInMonths(profile.birth,date);
+      if(ageMonths>maxTrainingAge) return [];
+      const states=statesOf(row.id);
+      return [...readingModules].map(module=>({profile,session:{
+        child:row.id,date,module,mode:'train',level:states[module]?.level??initialLevel(modules[module],{...profile,ageMonths})
+      }}));
+    });
+    await bank.prepareDay(date,work);
+  })().catch(error=>console.error('Daily reading preparation failed:',error));
+}
+server.listen(Number(process.env.PORT||3000),'0.0.0.0',()=>{
+  console.log('CogGrow listening on '+server.address().port);
+  queueDailyReading();
+});
+for(const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{
+  if(closing) return;
+  closing=true;
+  clearTimeout(readingTimer);
+  server.close(()=>{db.close();process.exit(0);});
+});

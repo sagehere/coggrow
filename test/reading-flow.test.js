@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { ageBand, dayKey, maxTrainingAge } from '../rules.js';
-import { overlaps } from '../reading.js';
+import { nextMidnight, overlaps } from '../reading.js';
 
 test('age ranges include the whole eighteenth year and detect passages with replaced names',()=>{
   const expected=[[96,'8-9'],[119,'8-9'],[120,'10-12'],[155,'10-12'],[156,'13-15'],[191,'13-15'],[192,'16-18'],[227,'16-18'],[228,'adult']];
@@ -84,8 +85,11 @@ test('fresh reading via scheduled and library starts, parallel requests, moderat
   assert.equal((await api('/child/'+boundary.id)).profile.ageMonths,227);
   await api('/children',{name:'越界',birth:birthday(19),grade:12},400);
   async function prepare(path){
+    const current=await api(path);
+    if(current.question) return current;
+    await api(path+'/prepare',{manual:true,index:current.index});
     for(let attempt=0;attempt<50;attempt++){
-      const found=await api(path+'/prepare',{background:true});
+      const found=await api(path+'/prepare',{});
       assert.equal(found.readingIssue,undefined);
       if(found.question) return found;
       await setTimeout(12);
@@ -95,8 +99,12 @@ test('fresh reading via scheduled and library starts, parallel requests, moderat
   const limited=await api('/children',{name:'限流测试',birth:birthday(16),grade:11},201);
   const limitedPath='/child/'+limited.id;
   const denied=await api(limitedPath+'/start',{module:'cause'});
-  const unavailable=await api(limitedPath+'/sessions/'+denied.id+'/prepare',{},503);
-  assert.match(unavailable.error,/HTTP 429/);
+  const deniedSession=limitedPath+'/sessions/'+denied.id;
+  const exhausted=await api(deniedSession+'/prepare',{});
+  assert.match(exhausted.readingIssue,/手动生成/);
+  await api(deniedSession+'/prepare',{manual:true,index:denied.index});
+  const unavailable=await api(deniedSession+'/prepare',{});
+  assert.match(unavailable.readingIssue,/HTTP 429/);
   assert.equal((await api(limitedPath+'/sessions/'+denied.id)).question,undefined);
   const advanced='/child/'+accounts.at(-1)[0];
   const initialGame=await api(advanced+'/start',{module:'search'});
@@ -163,4 +171,67 @@ test('fresh reading via scheduled and library starts, parallel requests, moderat
     const group=exported.reading.find(q=>q.id===item.id);
     assert.equal((await api(path+'/report')).sessions.find(q=>q.id===group.session).n,3);
   }
+});
+
+test('daily reading starts at configured midnight, resumes after restart and does not refill consumed stock', {timeout:12000}, async t=>{
+  const timezone='Asia/Shanghai';
+  assert.equal(new Date(nextMidnight(timezone,Date.parse('2026-12-02T15:59:58Z'))).toISOString(),'2026-12-02T16:00:00.000Z');
+  assert.equal(new Date(nextMidnight('America/New_York',Date.parse('2026-03-08T05:00:00Z'))).toISOString(),'2026-03-09T04:00:00.000Z');
+  const dir=await mkdtemp(join(tmpdir(),'coggrow-daily-'));
+  let processRef;
+  const stop=async()=>{
+    if(processRef?.exitCode!==null||!processRef) return;
+    const done=once(processRef,'exit');
+    processRef.kill();
+    await done;
+  };
+  t.after(async()=>{await stop();await rm(dir,{recursive:true,force:true});});
+  const preload='data:text/javascript,'+encodeURIComponent('('+mockModel.toString()+')()');
+  let origin, cookie='';
+  async function launch(enableAi){
+    processRef=spawn(process.execPath,['--import',preload,'server.js'],{cwd:new URL('..',import.meta.url),
+      env:{...process.env,AI_BASE_URL:enableAi?'https://mock.example/v1':'',AI_MODEL:'mock-text',AI_KEY:'mock',
+        DATA_DIR:dir,PORT:'0',TZ:timezone,SETUP_CODE:'test-only'}});
+    const [hello]=await once(processRef.stdout,'data');
+    origin='http://127.0.0.1:'+hello.toString().match(/on (\d+)/)[1]+'/api';
+  }
+  async function api(path,body){
+    const response=await fetch(origin+path,{method:body===undefined?'GET':'POST',headers:{Cookie:cookie,'Content-Type':'application/json'},
+      body:body===undefined?undefined:JSON.stringify(body)});
+    if(response.headers.has('set-cookie')) cookie=response.headers.get('set-cookie').split(';')[0];
+    const value=await response.json();
+    assert.ok(response.ok,JSON.stringify(value));
+    return value;
+  }
+  await launch(false);
+  await api('/setup',{username:'family',password:'test-password',setupCode:'test-only'});
+  const year=Number(dayKey(timezone).slice(0,4));
+  const {id}=await api('/children',{name:'备题测试',birth:(year-12)+'-06-01',grade:6});
+  await stop();
+  await launch(true);
+  const db=new DatabaseSync(join(dir,'coggrow.db'),{readOnly:true});
+  t.after(()=>db.close());
+  const daily=()=>db.prepare('SELECT module,count,failed FROM reading_daily WHERE child=? ORDER BY module').all(id).map(row=>({...row}));
+  const used=()=>db.prepare('SELECT sum(used) AS n FROM reading_budget WHERE child=?').get(id).n;
+  for(let i=0;i<100&&daily().reduce((n,item)=>n+item.count,0)<12;i++) await setTimeout(20);
+  assert.deepEqual(daily(),['cause','reading','sentence'].map(module=>({module,count:4,failed:0})));
+  const originalBudget=used();
+  const base='/child/'+id;
+  let result=await api(base+'/start',{module:'reading'});
+  const session=base+'/sessions/'+result.id;
+  const seen=new Set();
+  for(let i=0;i<4;i++){
+    assert.ok(result.question?.passage);
+    seen.add(result.question.passage);
+    result=await api(session+'/answer',{index:i,nonce:randomUUID(),answer:'乙组'});
+  }
+  assert.equal(seen.size,4);
+  assert.equal(result.status,'complete');
+  assert.equal(used(),originalBudget);
+  await stop();
+  await launch(true);
+  const empty=await api(base+'/start',{module:'reading'});
+  assert.equal(empty.preparing,true);
+  assert.equal(used(),originalBudget);
+  assert.equal(daily().find(item=>item.module==='reading').count,4);
 });

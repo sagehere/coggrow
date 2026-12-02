@@ -112,6 +112,10 @@ test('family flow, idempotent submissions, authorization, calendar and restorati
   assert.equal(final.info.ruleVersion,'1');
   const next=await parent(url+'/start',{module:'reading'});
   assert.equal(next.preparing,true);
-  const failure=await parent(url+'/sessions/'+next.id+'/prepare',{},503);
-  assert.match(failure.error,/未配置 AI/);
+  const empty=await parent(url+'/sessions/'+next.id+'/prepare',{});
+  assert.match(empty.readingIssue,/手动生成/);
+  assert.equal(empty.readingGenerating,false);
+  await parent(url+'/sessions/'+next.id+'/prepare',{manual:true,index:0});
+  const failure=await parent(url+'/sessions/'+next.id+'/prepare',{});
+  assert.match(failure.readingIssue,/未配置 AI/);
 });

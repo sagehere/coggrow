@@ -181,7 +181,7 @@ function settingsScreen(){
 }
 function aiScreen(){
   const pending=drafts.filter(d=>d.status==='pending');
-  return '<section class="card"><h2>阅读材料</h2><p>'+(bootstrap.ai?'做题时自动生成。发现错题可在这里撤回。':'请配置 AI 服务以自动准备新题。')+'</p>'+
+  return '<section class="card"><h2>阅读材料</h2><p>'+(bootstrap.ai?'每天 0 点备题，用完可手动生成。':'配置 AI 服务后可自动备题及手动生成。')+'</p>'+
     generated.map(item=>'<details><summary>'+moduleFor(item.module).name+(item.withdrawn?' · 已撤回':'')+'</summary><p>'+esc(item.body.passage)+'</p><p><strong>'+esc(item.body.prompt)+'</strong></p><p>'+
       esc(item.body.options.join(' / '))+'</p><p>答案 '+esc(item.body.correct)+'</p><p>'+esc(item.body.evidence)+'</p>'+
       (item.withdrawn?'':button('withdraw-reading','撤回题目','data-id="'+item.id+'"','plain'))+'</details>').join('')+
@@ -254,8 +254,9 @@ function trainingScreen(){
       '<div class="exercise-foot">'+(retry&&!feedback.retrying?button('try-again','再试一次'):'')+
       button('next-question',session.status==='active'?'下一题':'看结果','','primary')+'</div>';
   }else if(!q){
-    controls=bar+'<p role="status" aria-live="polite">'+esc(readingFailure||'正在准备新题…')+'</p>'+
-      '<div class="exercise-foot">'+(readingFailure?button('prepare-reading','重试','','primary'):'')+button('back-home','先练别项')+'</div>';
+    const generating=session.readingGenerating||preparingKey===session.id+':'+session.index;
+    controls=bar+'<p role="status" aria-live="polite">'+esc(generating?'正在生成新题…':readingFailure||'新题已用完。')+'</p>'+
+      '<div class="exercise-foot">'+(generating?'':button('prepare-reading','生成新题','','primary'))+button('back-home','先练别项')+'</div>';
   }else{
     let play='';
     if(m.kind==='grid'){
@@ -344,7 +345,7 @@ function wireTraining(){
   if(feedback) $('[data-focus]')?.focus?.();
   if(s.status!=='active'||awaitingInput||feedback)return;
   if(s.preparing){
-    if(!readingFailure) void prepareReading();
+    if(s.readingGenerating&&!readingFailure) void prepareReading();
     return;
   }
   const pending=readPending();
@@ -465,24 +466,25 @@ function wireTraining(){
     }
   }
 }
-async function prepareReading(retry=false){
+async function prepareReading(manual=false){
   if(!session?.preparing) return;
   const key=session.id+':'+session.index;
   if(preparingKey===key) return;
   preparingKey=key;
   const path=childPath('/sessions/'+session.id+'/prepare');
   try{
-    let updated=await api(path,{background:true,retry});
-    while(updated.preparing&&!updated.readingIssue&&session?.id+':'+session?.index===key){
+    let updated=await api(path,manual?{manual:true,index:session.index}:{});
+    while(updated.preparing&&updated.readingGenerating&&session?.id+':'+session?.index===key){
       await new Promise(resolve=>setTimeout(resolve,850));
       if(session?.id+':'+session?.index!==key) return;
-      updated=await api(path,{background:true});
+      updated=await api(path,{});
     }
     if(session?.id+':'+session?.index!==key) return;
     session=updated;
     readingFailure=updated.readingIssue||'';
   }catch(error){
     if(session?.id+':'+session?.index!==key) return;
+    session={...session,readingGenerating:false};
     readingFailure=error.message||'新题暂时没准备好。';
   }finally{
     if(preparingKey===key) preparingKey='';
