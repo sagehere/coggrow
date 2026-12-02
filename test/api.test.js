@@ -90,4 +90,28 @@ test('family flow, idempotent submissions, authorization, calendar and restorati
   assert.equal(restored.trials.length,8);
   assert.equal(restored.observations[0].value,'unseen');
   assert.equal(restored.profile.name,'小岚');
+  const previous=once(processRef,'exit');
+  processRef.kill();
+  await previous;
+  const legacy=new DatabaseSync(join(backupDir,'coggrow.db'));
+  legacy.exec('DROP TABLE reading_items; DROP TABLE reading_budget; DROP TABLE trial_retries; ALTER TABLE sessions DROP COLUMN rules_version; PRAGMA user_version=2;');
+  const oldId=randomUUID();
+  const oldQuestions=[{prompt:'小周去了哪里？',passage:'小周走进了图书馆。',options:['图书馆','公园','车站','教室'],correct:'图书馆'}];
+  legacy.prepare('INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(oldId,id,first.today.date,
+    'reading','train',1,0,'pointer',JSON.stringify(oldQuestions),Date.now(),null,'active',0);
+  legacy.close();
+  base=await start(backupDir);
+  await parent('/login',{username:'family',password:'test-password'});
+  const active=await parent(url+'/start',{module:'reading'});
+  assert.equal(active.id,oldId);
+  assert.equal(active.question.passage,oldQuestions[0].passage);
+  assert.equal(active.rulesVersion,'1');
+  const finished=await parent(url+'/sessions/'+oldId+'/answer',{index:0,answer:'图书馆',nonce:randomUUID()});
+  assert.equal(finished.status,'complete');
+  const final=(await parent(url+'/export.json')).trials.find(t=>t.session===oldId);
+  assert.equal(final.info.ruleVersion,'1');
+  const next=await parent(url+'/start',{module:'reading'});
+  assert.equal(next.preparing,true);
+  const failure=await parent(url+'/sessions/'+next.id+'/prepare',{},503);
+  assert.match(failure.error,/未配置 AI/);
 });
